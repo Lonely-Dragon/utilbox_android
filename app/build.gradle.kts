@@ -18,6 +18,11 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // 只保留主流真机 ABI，避免 OpenCV / ONNX Runtime 全 ABI 打包导致 APK 过大
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -51,7 +56,9 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(libs.ncnnandroidppocr)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("org.opencv:opencv:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

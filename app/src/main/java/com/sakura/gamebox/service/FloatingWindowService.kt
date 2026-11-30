@@ -30,6 +30,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.sakura.gamebox.MainActivity
+import com.sakura.gamebox.ScriptSwitchActivity
 import com.sakura.gamebox.R
 import com.sakura.gamebox.GameboxTaskState
 import com.sakura.gamebox.net.ScriptConfigStore
@@ -672,15 +673,20 @@ class FloatingWindowService : Service() {
 
         private fun buildItems(): List<RadialItem> {
             val scriptRunning = ScreenCaptureService.isScriptRunning
+            val toggleColor = when {
+                scriptRunning -> COLOR_RED
+                ScriptConfigStore.scriptApplied -> COLOR_GREEN
+                else -> COLOR_GRAY
+            }
             return listOf(
                 RadialItem(
                     if (scriptRunning) "停止" else "开始",
-                    if (scriptRunning) COLOR_RED else COLOR_GREEN,
+                    toggleColor,
                     -67.5f, RadialAction.TOGGLE
                 ),
                 RadialItem("OCR", COLOR_BLUE, -22.5f, RadialAction.OCR),
                 RadialItem("日志", COLOR_GRAY, 22.5f, RadialAction.LOG),
-                RadialItem("设置", COLOR_GRAY, 67.5f, RadialAction.SETTINGS)
+                RadialItem("切换", COLOR_GRAY, 67.5f, RadialAction.SETTINGS)
             )
         }
 
@@ -782,9 +788,18 @@ class FloatingWindowService : Service() {
             RadialAction.TOGGLE -> toggleScript()
             RadialAction.OCR -> startOcrCapture()
             RadialAction.LOG -> toggleLogPanel()
-            RadialAction.SETTINGS -> openSettings()
+            // 「切换」按钮：弹出脚本列表对话框，不跳转设置页。
+            RadialAction.SETTINGS -> openScriptSwitchDialog()
         }
         setExpanded(false)
+    }
+
+    /** 拉起脚本切换对话框 Activity（透明主题，仅承载 AlertDialog）。 */
+    private fun openScriptSwitchDialog() {
+        val intent = Intent(this, ScriptSwitchActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        startActivity(intent)
     }
 
     private fun toggleScript() {
@@ -794,7 +809,6 @@ class FloatingWindowService : Service() {
             return
         }
         if (!ScriptConfigStore.scriptApplied) {
-            Toast.makeText(this, "请先在设置中确定脚本", Toast.LENGTH_SHORT).show()
             return
         }
         if (!GameboxAccessibilityService.isRunning || !AccessibilityPermission.isEnabled(this)) {
@@ -832,6 +846,7 @@ class FloatingWindowService : Service() {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_TARGET_PAGE, MainActivity.TARGET_PAGE_SETTINGS)
+            putExtra(MainActivity.EXTRA_SWITCH_SCRIPT, true)
         }
         startActivity(intent)
     }

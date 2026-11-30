@@ -20,6 +20,7 @@ import android.view.WindowManager
 import com.sakura.gamebox.GameboxTaskState
 import com.sakura.gamebox.MainActivity
 import com.sakura.gamebox.R
+import com.sakura.gamebox.net.RemoteLog
 import com.sakura.gamebox.net.ScriptConfigStore
 import com.sakura.gamebox.service.GameboxAccessibilityService
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,10 +38,17 @@ class ScreenCaptureService : android.app.Service() {
     private var capture: ScreenCaptureManager? = null
     private var ocrEngine: OcrEngine? = null
     private val busy = AtomicBoolean(false)
+
+    /** 动作队列执行中：暂停下一轮 OCR，等队列（含 wait）全部结束再继续。 */
+    @Volatile
+    private var isDispatchingActions = false
     private var screenWidth = 0
     private var screenHeight = 0
     private var densityDpi = 0
     private var rotation = 0
+
+    /** 脚本循环轮次，仅用于日志定位。 */
+    private var scriptRound = 0L
 
     /** 脚本运行调度（主线程派发手势，工作线程外只做 post）。 */
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -51,6 +59,7 @@ class ScreenCaptureService : android.app.Service() {
     override fun onCreate() {
         super.onCreate()
         OcrState.init(this)
+        IconTemplateStore.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -209,14 +218,44 @@ class ScreenCaptureService : android.app.Service() {
         // 以「设置里已确定脚本」为准，而不是规则条数：测试脚本可能暂无规则，
         // 但既然已确定就允许运行（空规则=只持续识别、不派发动作）。
         if (!ScriptConfigStore.scriptApplied) {
+            Log.w(TAG, "script loop ignored: no script bound")
             GameboxTaskState.setStatus("请先在设置中确定脚本")
             return
         }
+        // 进程重启后规则从 SharedPreferences 恢复，不经过绑定脚本流程，
+        // 模板可能一张都没加载；先补齐再起循环，否则图标规则会一直静默跳过。
+        val pendingIcons = IconTemplateStore.refsOf(OcrState.rules)
+            .count { IconTemplateStore.get(it) == null }
+        if (pendingIcons > 0) {
+            GameboxTaskState.setStatus("正在加载 $pendingIcons 个图标模板...")
+            Log.d(TAG, "script loop: loading $pendingIcons icon templates before start")
+            Thread({
+                val loaded = runCatching {
+                    IconTemplateStore.ensureLoadedForRules(OcrState.rules)
+                }.getOrDefault(0)
+                Log.d(TAG, "script loop: icon templates ready = $loaded")
+                mainHandler.post { beginScriptLoop() }
+            }, "gamebox-icon-preload").start()
+            return
+        }
+        beginScriptLoop()
+    }
+
+    /** 图标模板就绪后真正起循环（与 [startScriptLoop] 共用同一套状态设置）。 */
+    private fun beginScriptLoop() {
+        if (isScriptRunning) return
         val ruleCount = OcrState.rules.size
         isScriptRunning = true
+        scriptRound = 0L
+        isDispatchingActions = false
         OcrState.setEnabled(true)
-        GameboxTaskState.setStatus("脚本运行中：$ruleCount 条规则")
+        GameboxTaskState.setStatus("脚本开始运行")
         Log.d(TAG, "script loop started: $ruleCount rules")
+        RemoteLog.setActivationCode(ScriptConfigStore.activationCode)
+        RemoteLog.log(
+            RemoteLog.ACTION_SCRIPT,
+            "脚本开始：$ruleCount 条规则，轮间隔 ${ScriptConfigStore.loopDelayMs}ms"
+        )
         mainHandler.removeCallbacks(scriptRunnable)
         scriptRunnable.run()
     }
@@ -224,11 +263,13 @@ class ScreenCaptureService : android.app.Service() {
     private fun stopScriptLoop() {
         if (!isScriptRunning) return
         isScriptRunning = false
+        isDispatchingActions = false
         OcrState.setEnabled(false)
         mainHandler.removeCallbacks(scriptRunnable)
         mainHandler.removeCallbacksAndMessages(ACTION_TOKEN)
         GameboxTaskState.setStatus("空闲")
         Log.d(TAG, "script loop stopped")
+        RemoteLog.log(RemoteLog.ACTION_SCRIPT, "脚本停止：共 $scriptRound 轮")
     }
 
     /** 脚本模式下一帧：请求截帧 → 识别 → 命中则派发动作 → 延时下一帧。 */
@@ -236,6 +277,8 @@ class ScreenCaptureService : android.app.Service() {
         if (!isScriptRunning) return
         val manager = capture
         if (manager == null || !manager.isPrepared) {
+            // 静默退出是排查时最容易漏掉的路径，必须留日志。
+            Log.w(TAG, "script loop aborted: projection unavailable (manager=$manager)")
             GameboxTaskState.setStatus("截屏投影不可用，请重新授权")
             isScriptRunning = false
             return
@@ -243,9 +286,12 @@ class ScreenCaptureService : android.app.Service() {
         manager.captureOneFrame(
             onFrame = { image -> handleScriptFrame(image) },
             onDelivered = {
-                if (isScriptRunning) {
-                    val delay = ScriptConfigStore.pollIntervalMs.coerceAtLeast(100L)
-                    mainHandler.postDelayed(scriptRunnable, delay)
+                if (isScriptRunning && !isDispatchingActions) {
+                    // 轮间隔取远程脚本配置的 loop_delay，避免写死在客户端。
+                    mainHandler.postDelayed(
+                        scriptRunnable,
+                        ScriptConfigStore.loopDelayMs.coerceAtLeast(100L)
+                    )
                 }
             }
         )
@@ -263,14 +309,57 @@ class ScreenCaptureService : android.app.Service() {
             return
         }
         try {
-            val results = engine.recognize(image)
-            val match = OcrRuleEngine(OcrState.rules).match(results).firstOrNull()
-            OcrState.publish(results, match)
-            if (match != null) {
-                GameboxTaskState.setStatus("命中：${match.rule.name}")
-                dispatchActions(match.actions, 0, match.matchedText)
-            } else {
-                GameboxTaskState.setStatus("脚本运行中")
+            val rules = OcrState.rules
+            val hasIconRules = rules.any { it.triggerType == TriggerType.ICON }
+            // 图标规则需要整帧灰度图，OCR 需要同一个 Bitmap：
+            // 只解码一次，两边共用，避免重复 copy Image 的像素缓冲。
+            val bitmap = engine.toBitmap(image)
+            if (bitmap == null) {
+                Log.w(TAG, "script frame: decode bitmap failed")
+                return
+            }
+            try {
+                val ocrStart = SystemClock.uptimeMillis()
+                val results = engine.recognize(bitmap)
+                val ocrMs = SystemClock.uptimeMillis() - ocrStart
+                val iconStart = SystemClock.uptimeMillis()
+                val textMatches = OcrRuleEngine(rules).matchAll(results)
+                val iconMatches = if (hasIconRules) matchIconRules(rules, bitmap) else emptyList()
+                val iconMs = SystemClock.uptimeMillis() - iconStart
+                val matches = textMatches + iconMatches
+                scriptRound++
+                OcrState.publish(results, matches.firstOrNull())
+                if (matches.isNotEmpty()) {
+                    val names = matches.joinToString("") { "「${it.rule.name}」" }
+                    GameboxTaskState.setStatus("第${scriptRound}轮：命中$names")
+                    // 多条规则的动作拼成一条串行队列：
+                    // 补兵 click → wait 2000 → 前往 click → wait 5000
+                    val steps = matches.flatMap { m ->
+                        m.actions.map { ActionStep(it, m) }
+                    }
+                    Log.d(
+                        TAG,
+                        "round $scriptRound matched=$names ocr=${ocrMs}ms icon=${iconMs}ms " +
+                            "texts=${results.size} steps=${steps.size}"
+                    )
+                    RemoteLog.logScriptRound(scriptRound, names, ocrMs, iconMs, results.size)
+                    if (steps.isNotEmpty()) {
+                        isDispatchingActions = true
+                        dispatchSteps(steps, 0)
+                    }
+                } else {
+                    GameboxTaskState.setStatus("第${scriptRound}轮：未命中")
+                    // 未命中时把识别到的文字打出来，否则无法判断是「画面上没有目标」
+                    // 还是「识别到了但关键词/规则没对上」。
+                    Log.d(
+                        TAG,
+                        "round $scriptRound missed ocr=${ocrMs}ms icon=${iconMs}ms " +
+                            "texts=${results.size} sample=${results.take(20).joinToString("|") { it.text }}"
+                    )
+                    RemoteLog.logScriptRound(scriptRound, "", ocrMs, iconMs, results.size)
+                }
+            } finally {
+                bitmap.recycle()
             }
         } catch (e: Exception) {
             Log.w(TAG, "script OCR frame failed: ${e.message}")
@@ -280,42 +369,93 @@ class ScreenCaptureService : android.app.Service() {
         }
     }
 
-    /** 按顺序执行命中规则的动作；Sleep 用延时串接，保证手势在主线程派发。 */
-    private fun dispatchActions(
-        actions: List<OcrAction>,
-        index: Int,
-        matchedText: RecognizedText?
-    ) {
-        if (!isScriptRunning || index >= actions.size) return
+    /**
+     * 图标规则匹配：Bitmap → 灰度 Mat → 逐条规则模板匹配。
+     * 模板由 IconTemplateStore 缓存，未加载成功的规则自动跳过。
+     */
+    private fun matchIconRules(rules: List<OcrRule>, bitmap: android.graphics.Bitmap): List<RuleMatch> {
+        val gray = IconMatcher.toGrayMat(bitmap) ?: return emptyList()
+        return try {
+            IconRuleEngine(rules).matchAll(gray)
+        } finally {
+            runCatching { gray.release() }
+        }
+    }
+
+    /** 一条待执行动作及其命中记录（点击时用于取文字/图标中心）。 */
+    private data class ActionStep(
+        val action: OcrAction,
+        val match: RuleMatch
+    )
+
+    /** 串行执行动作队列；全部完成后才允许进入下一轮 OCR。 */
+    private fun dispatchSteps(steps: List<ActionStep>, index: Int) {
+        if (!isScriptRunning || index >= steps.size) {
+            finishActionSequence()
+            return
+        }
         mainHandler.postAtTime({
             if (!isScriptRunning) return@postAtTime
-            when (val action = actions[index]) {
+            val step = steps[index]
+            when (val action = step.action) {
                 is OcrAction.Click -> {
-                    val x = if (action.x > 0f) action.x else matchedText?.run { (left + right) / 2f } ?: 0f
-                    val y = if (action.y > 0f) action.y else matchedText?.run { (top + bottom) / 2f } ?: 0f
-                    if (x > 0f && y > 0f) GameboxAccessibilityService.requestClick(x, y)
-                    scheduleNextAction(actions, index, ACTION_GAP_MS)
+                    val x = if (action.x > 0f) action.x else step.match.hitX
+                    val y = if (action.y > 0f) action.y else step.match.hitY
+                    if (x > 0f && y > 0f) {
+                        val ok = GameboxAccessibilityService.requestClick(x, y)
+                        Log.d(
+                            TAG,
+                            "action click($x, $y) rule=${step.match.rule.name} dispatched=$ok"
+                        )
+                    } else {
+                        // 命中中心为 0 通常是 OCR 文本框宽高异常，必须留痕，否则表现为「命中但不点」。
+                        Log.w(
+                            TAG,
+                            "action click skipped: invalid point ($x, $y) " +
+                                "rule=${step.match.rule.name} text=${step.match.matchedText?.text}"
+                        )
+                    }
+                    scheduleNextStep(steps, index, ACTION_GAP_MS)
                 }
                 is OcrAction.Swipe -> {
-                    GameboxAccessibilityService.requestSwipe(
+                    val ok = GameboxAccessibilityService.requestSwipe(
                         action.x1, action.y1, action.x2, action.y2, action.durationMs
                     )
-                    scheduleNextAction(actions, index, ACTION_GAP_MS)
+                    Log.d(
+                        TAG,
+                        "action swipe(${action.x1}, ${action.y1} -> ${action.x2}, ${action.y2}, " +
+                            "${action.durationMs}ms) rule=${step.match.rule.name} dispatched=$ok"
+                    )
+                    scheduleNextStep(steps, index, ACTION_GAP_MS)
                 }
-                is OcrAction.Sleep -> scheduleNextAction(actions, index, action.ms)
+                is OcrAction.Sleep -> {
+                    Log.d(TAG, "action sleep(${action.ms}ms) rule=${step.match.rule.name}")
+                    scheduleNextStep(steps, index, action.ms)
+                }
                 is OcrAction.Input -> {
                     Log.w(TAG, "input action not supported via gesture: ${action.text}")
-                    scheduleNextAction(actions, index, ACTION_GAP_MS)
+                    scheduleNextStep(steps, index, ACTION_GAP_MS)
                 }
                 OcrAction.Stop -> stopScriptLoop()
             }
         }, ACTION_TOKEN, SystemClock.uptimeMillis())
     }
 
-    private fun scheduleNextAction(actions: List<OcrAction>, index: Int, delayMs: Long) {
+    private fun scheduleNextStep(steps: List<ActionStep>, index: Int, delayMs: Long) {
         mainHandler.postAtTime({
-            dispatchActions(actions, index + 1, null)
+            dispatchSteps(steps, index + 1)
         }, ACTION_TOKEN, SystemClock.uptimeMillis() + delayMs.coerceAtLeast(0L))
+    }
+
+    /** 整个动作队列（含 wait）结束后，才调度下一轮 OCR。 */
+    private fun finishActionSequence() {
+        isDispatchingActions = false
+        if (isScriptRunning) {
+            mainHandler.postDelayed(
+                scriptRunnable,
+                ScriptConfigStore.loopDelayMs.coerceAtLeast(100L)
+            )
+        }
     }
 
     override fun onDestroy() {

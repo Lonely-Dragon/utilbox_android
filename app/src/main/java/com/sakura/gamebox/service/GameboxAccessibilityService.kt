@@ -51,28 +51,60 @@ class GameboxAccessibilityService : AccessibilityService() {
 
         /** OCR 规则触发的点击：在主线程派发手势。 */
         fun requestClick(x: Float, y: Float): Boolean {
-            val service = instance ?: return false
+            val service = instance
+            if (service == null) {
+                Log.w(TAG, "requestClick($x, $y) dropped: accessibility service not bound")
+                return false
+            }
             val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }
             val gesture = GestureDescription.Builder()
                 .addStroke(
                     GestureDescription.StrokeDescription(path, 0L, CLICK_DURATION_MILLIS)
                 )
                 .build()
-            return service.dispatchGesture(gesture, null, service.mainHandler)
+            val dispatched = service.dispatchGesture(gesture, callback("click($x, $y)"), service.mainHandler)
+            if (!dispatched) {
+                Log.w(TAG, "requestClick($x, $y) rejected by system (dispatchGesture=false)")
+            }
+            return dispatched
         }
 
         /** 脚本动作触发的滑动：从起点拖到终点，durationMs 毫秒。 */
         fun requestSwipe(
             x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long
         ): Boolean {
-            val service = instance ?: return false
+            val service = instance
+            if (service == null) {
+                Log.w(TAG, "requestSwipe($x1, $y1 -> $x2, $y2) dropped: accessibility service not bound")
+                return false
+            }
             val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
             val gesture = GestureDescription.Builder()
                 .addStroke(
                     GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(1L))
                 )
                 .build()
-            return service.dispatchGesture(gesture, null, service.mainHandler)
+            val label = "swipe($x1, $y1 -> $x2, $y2, ${durationMs}ms)"
+            val dispatched = service.dispatchGesture(gesture, callback(label), service.mainHandler)
+            if (!dispatched) {
+                Log.w(TAG, "request $label rejected by system (dispatchGesture=false)")
+            }
+            return dispatched
+        }
+
+        /**
+         * 手势结果回调。dispatchGesture 返回 true 只代表「已受理」，
+         * 真正注入失败（被系统取消、被其它手势抢占、落在不可点区域）只会体现在这里，
+         * 所以必须打日志，否则点击失败在客户端完全静默。
+         */
+        private fun callback(label: String) = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                Log.d(TAG, "gesture $label completed")
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                Log.w(TAG, "gesture $label cancelled by system")
+            }
         }
 
         private const val CLICK_DURATION_MILLIS = 80L

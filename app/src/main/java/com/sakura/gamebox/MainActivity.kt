@@ -20,14 +20,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import com.sakura.gamebox.net.RemoteLog
 import com.sakura.gamebox.net.ScriptConfigApi
 import com.sakura.gamebox.net.ScriptBrief
 import com.sakura.gamebox.net.ScriptConfigStore
 import com.sakura.gamebox.net.ScriptRuleParser
+import com.sakura.gamebox.ocr.IconTemplateStore
 import com.sakura.gamebox.ocr.OcrState
 import com.sakura.gamebox.ocr.ScreenCaptureService
 import com.sakura.gamebox.service.FloatingWindowService
@@ -41,6 +42,8 @@ class MainActivity : ComponentActivity() {
     private var floatingRunning = mutableStateOf(false)
     private var targetPage = mutableStateOf(AppPage.Permission)
     private var showAccessibilityDialog = mutableStateOf(false)
+    /** 悬浮窗「切换」按钮请求刷新脚本列表的触发器。 */
+    private var switchScriptRequest = mutableStateOf(0)
     // 本次授权是否为「立刻截一帧」；App 启动时的常驻授权为 false。
     private var captureNowRequested = false
     // 本次进程内是否已发起过常驻授权，避免 onResume 重复弹窗。
@@ -69,7 +72,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         OcrState.init(this)
         ScriptConfigStore.init(this)
+        IconTemplateStore.init(this)
         targetPage.value = pageFromIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_SWITCH_SCRIPT, false) == true) {
+            switchScriptRequest.value = 1
+        }
         enableEdgeToEdge()
         setContent {
             GameboxTheme {
@@ -78,6 +85,7 @@ class MainActivity : ComponentActivity() {
                     overlayGranted = overlayGranted.value,
                     accessibilityGranted = accessibilityGranted.value,
                     floatingRunning = floatingRunning.value,
+                    switchScriptRequest = switchScriptRequest.value,
                     showAccessibilityDialog = showAccessibilityDialog.value,
                     onDismissAccessibilityDialog = { showAccessibilityDialog.value = false },
                     onConfirmAccessibilityDialog = {
@@ -116,6 +124,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         targetPage.value = pageFromIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_SWITCH_SCRIPT, false)) {
+            switchScriptRequest.value += 1
+        }
     }
 
     private fun refreshState() {
@@ -181,6 +192,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_TARGET_PAGE = "target_page"
         const val TARGET_PAGE_SETTINGS = "settings"
+        const val EXTRA_SWITCH_SCRIPT = "switch_script"
         private const val PREFS_NAME = "gamebox_first_launch"
         private const val PREFS_GUIDED_ONCE = "guided_once"
     }
@@ -192,6 +204,7 @@ private fun ControlPanel(
     overlayGranted: Boolean,
     accessibilityGranted: Boolean,
     floatingRunning: Boolean,
+    switchScriptRequest: Int,
     showAccessibilityDialog: Boolean,
     onDismissAccessibilityDialog: () -> Unit,
     onConfirmAccessibilityDialog: () -> Unit,
@@ -239,7 +252,10 @@ private fun ControlPanel(
                 onRequestAccessibility = onRequestAccessibility
             )
 
-            AppPage.Settings -> SettingsPage(modifier = Modifier.padding(innerPadding))
+            AppPage.Settings -> SettingsPage(
+                modifier = Modifier.padding(innerPadding),
+                switchRequest = switchScriptRequest
+            )
         }
     }
 }
@@ -303,7 +319,10 @@ private fun PermissionPage(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsPage(modifier: Modifier = Modifier) {
+private fun SettingsPage(
+    modifier: Modifier = Modifier,
+    switchRequest: Int = 0
+) {
     var scripts by remember { mutableStateOf<List<ScriptBrief>>(ScriptConfigStore.scripts) }
     var expanded by remember { mutableStateOf(false) }
     var selected by remember {
@@ -312,9 +331,7 @@ private fun SettingsPage(modifier: Modifier = Modifier) {
     }
     var fetchResult by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
-    var unlocking by remember { mutableStateOf(false) }
-    // 「确定/解锁」按钮状态：true=已确定脚本（红色解锁），false=未确定（蓝色确定）
-    var scriptApplied by remember { mutableStateOf(ScriptConfigStore.scriptApplied) }
+    var binding by remember { mutableStateOf(false) }
     var appliedName by remember { mutableStateOf(ScriptConfigStore.appliedScriptName) }
     var activationCode by remember { mutableStateOf(ScriptConfigStore.activationCode) }
     var tokenResult by remember { mutableStateOf("") }
@@ -322,8 +339,89 @@ private fun SettingsPage(modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    LaunchedEffect(Unit) {
-        fetchResult = "请输入激活码后点击「获取」加载脚本"
+    fun refreshScripts() {
+        if (loading || binding) return
+        val code = activationCode.trim()
+        if (code.isEmpty()) {
+            fetchResult = "请先输入激活码"
+            return
+        }
+        loading = true
+        fetchResult = "获取脚本列表中..."
+        scope.launch {
+            runCatching { ScriptConfigApi.listScripts(code, "天下归心") }
+                .onSuccess { list ->
+                    scripts = list
+                    ScriptConfigStore.scripts = list
+                    val currentId = ScriptConfigStore.selectedScriptId
+                    selected = list.firstOrNull { it.id == currentId }
+                    ScriptConfigStore.selectedScriptId = selected?.id.orEmpty()
+                    fetchResult = if (list.isEmpty()) {
+                        "暂无可用脚本"
+                    } else {
+                        "已获取 ${list.size} 个脚本，请选择要使用的脚本"
+                    }
+                }
+                .onFailure { fetchResult = "获取失败：${it.message}" }
+            loading = false
+        }
+    }
+
+    /** 选中即切换：先清空旧脚本，再获取并绑定新脚本。 */
+    fun bindScript(script: ScriptBrief) {
+        if (binding) return
+        val code = activationCode.trim()
+        if (code.isEmpty()) {
+            fetchResult = "请先输入激活码"
+            return
+        }
+        binding = true
+        if (ScreenCaptureService.isScriptRunning) {
+            ScreenCaptureService.stopScript(context)
+        }
+        OcrState.setRules(emptyList())
+        ScriptConfigStore.scriptApplied = false
+        ScriptConfigStore.appliedScriptName = ""
+        appliedName = ""
+        fetchResult = "正在获取「${script.name}」..."
+        scope.launch {
+            runCatching { ScriptConfigApi.getConfig(script.id, code) }
+                .onSuccess { config ->
+                    val rules = ScriptRuleParser.parse(config.rules)
+                    OcrState.setRules(rules)
+                    ScriptConfigStore.scriptApplied = true
+                    ScriptConfigStore.appliedScriptName = config.name
+                    ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
+                    ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()
+                    appliedName = config.name
+                    fetchResult = "已切换为「${config.name}」：${rules.size} 条规则"
+                    // 图标规则需要先把模板下载并加载成 Mat，否则首轮匹配全部跳过。
+                    val icons = IconTemplateStore.preload(rules)
+                    if (icons > 0) fetchResult += "（已加载 $icons 个图标模板）"
+                    // 远程日志通道需要激活码才能上报，绑定成功即生效。
+                    RemoteLog.setActivationCode(code)
+                    RemoteLog.log(
+                        RemoteLog.ACTION_BIND,
+                        "绑定脚本「${config.name}」：${rules.size} 条规则，图标模板 $icons 个，" +
+                            "轮间隔 ${config.loopDelay}ms"
+                    )
+                }
+                .onFailure {
+                    fetchResult = "切换失败：${it.message}"
+                    RemoteLog.setActivationCode(code)
+                    RemoteLog.log(RemoteLog.ACTION_ERROR, "绑定脚本「${script.name}」失败：${it.message}")
+                }
+            binding = false
+        }
+    }
+
+    LaunchedEffect(switchRequest) {
+        if (switchRequest > 0) {
+            if (activationCode.isNotBlank()) refreshScripts()
+            else fetchResult = "请先输入激活码"
+        } else {
+            fetchResult = "请输入激活码后点击「刷新列表」"
+        }
     }
 
     Column(
@@ -457,112 +555,29 @@ private fun SettingsPage(modifier: Modifier = Modifier) {
                                     selected = script
                                     ScriptConfigStore.selectedScriptId = script.id
                                     expanded = false
+                                    bindScript(script)
                                 }
                             )
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                Button(
+                    onClick = { refreshScripts() },
+                    enabled = activationCode.isNotBlank() && !loading && !binding,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Button(
-                        onClick = {
-                            val code = activationCode.trim()
-                            if (code.isEmpty()) {
-                                fetchResult = "请先在上方输入激活码"
-                                return@Button
-                            }
-                            loading = true
-                            fetchResult = "获取中..."
-                            scope.launch {
-                                runCatching { ScriptConfigApi.listScripts(code, "天下归心") }
-                                    .onSuccess { list ->
-                                        scripts = list
-                                        ScriptConfigStore.scripts = list
-                                        if (list.isEmpty()) {
-                                            fetchResult = "暂无可用脚本"
-                                        } else {
-                                            val target = selected?.takeIf { s -> list.any { it.id == s.id } }
-                                                ?: list.first()
-                                            selected = target
-                                            ScriptConfigStore.selectedScriptId = target.id
-                                            fetchResult = "已获取 ${list.size} 个脚本，选中「${target.name}」"
-                                        }
-                                    }
-                                    .onFailure { fetchResult = "获取失败：${it.message}" }
-                                loading = false
-                            }
-                        },
-                        enabled = activationCode.isNotBlank() && !loading && !unlocking
-                    ) {
-                        Text(if (loading) "获取中..." else "获取")
-                    }
-
-                    Button(
-                        onClick = {
-                            if (scriptApplied) {
-                                // 解锁：清空已落实的脚本规则（不恢复内置默认规则）。
-                                // 仅当脚本正在运行时才下发停止命令，避免启动一个没有投影的空前台服务。
-                                if (ScreenCaptureService.isScriptRunning) {
-                                    ScreenCaptureService.stopScript(context)
-                                }
-                                OcrState.setRules(emptyList())
-                                ScriptConfigStore.scriptApplied = false
-                                ScriptConfigStore.appliedScriptName = ""
-                                scriptApplied = false
-                                appliedName = ""
-                                fetchResult = "已解锁：脚本规则已删除"
-                                return@Button
-                            }
-                            val code = activationCode.trim()
-                            if (code.isEmpty()) {
-                                fetchResult = "请先输入激活码"
-                                return@Button
-                            }
-                            val script = selected
-                            if (script == null) {
-                                fetchResult = "请先获取并选择脚本"
-                                return@Button
-                            }
-                            unlocking = true
-                            fetchResult = "确定中..."
-                            scope.launch {
-                                runCatching { ScriptConfigApi.getConfig(script.id, code) }
-                                    .onSuccess { config ->
-                                        val rules = ScriptRuleParser.parse(config.rules)
-                                        // 落实脚本规则并持久化，悬浮窗「开始」按钮将驱动这套规则。
-                                        OcrState.setRules(rules)
-                                        ScriptConfigStore.scriptApplied = true
-                                        ScriptConfigStore.appliedScriptName = config.name
-                                        ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
-                                        ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()
-                                        scriptApplied = true
-                                        appliedName = config.name
-                                        fetchResult = "已确定「${config.name}」：${rules.size} 条规则"
-                                    }
-                                    .onFailure { fetchResult = "确定失败：${it.message}" }
-                                unlocking = false
-                            }
-                        },
-                        enabled = (if (scriptApplied) true
-                                   else activationCode.isNotBlank() && selected != null) && !unlocking && !loading,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (scriptApplied) Color(0xFFE53935) else Color(0xFF1E88E5)
-                        )
-                    ) {
-                        Text(if (unlocking) "处理中..." else if (scriptApplied) "解锁" else "确定")
-                    }
+                    Text(if (loading) "获取中..." else "刷新列表")
                 }
 
-                if (scriptApplied && appliedName.isNotBlank()) {
-                    Text(
-                        "已确定脚本：$appliedName（悬浮窗点「开始」运行）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                Text(
+                    text = "当前已选择的脚本：${appliedName.ifBlank { "未选择" }}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (appliedName.isBlank())
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    else
+                        MaterialTheme.colorScheme.primary
+                )
 
                 if (fetchResult.isNotBlank()) {
                     Text(

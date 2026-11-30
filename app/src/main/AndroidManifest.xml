@@ -49,6 +49,14 @@
             android:excludeFromRecents="true"
             android:taskAffinity="" />
 
+        <!-- 悬浮窗「切换」按钮弹出的脚本列表对话框，透明主题仅承载 AlertDialog -->
+        <activity
+            android:name=".ScriptSwitchActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Gamebox.Transparent"
+            android:excludeFromRecents="true"
+            android:taskAffinity="" />
+
         <activity
             android:name=".ocr.OcrResultActivity"
             android:exported="false"

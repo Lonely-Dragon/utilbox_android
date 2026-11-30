@@ -83,7 +83,11 @@ object OcrState {
         listeners.toList().forEach { it() }
     }
 
-    /** 规则序列化：id|name|enabled|actions(;分隔)|关键词(;分隔) */
+    /**
+     * 规则序列化：id|name|enabled|actions(;分隔)|keywords(;分隔)|triggerType|iconId|iconName|iconHash|iconFile|iconThreshold|iconWidth|iconHeight
+     *
+     * 前 5 段是旧格式，图标相关字段追加在尾部，旧数据读出来 triggerType 默认 OCR。
+     */
     private fun encodeRules(value: List<OcrRule>): String = value.joinToString("\n") { rule ->
         val actions = rule.actions.joinToString(";") { action ->
             when (action) {
@@ -95,9 +99,18 @@ object OcrState {
                 OcrAction.Stop -> "STOP:"
             }
         }
+        val icon = rule.icon
         listOf(
             rule.id, rule.name, if (rule.enabled) "1" else "0", actions,
-            rule.keywords.joinToString(";")
+            rule.keywords.joinToString(";"),
+            rule.triggerType.name,
+            icon?.id.orEmpty(),
+            icon?.name.orEmpty(),
+            icon?.hash.orEmpty(),
+            icon?.file.orEmpty(),
+            icon?.threshold?.toString().orEmpty(),
+            icon?.width?.toString().orEmpty(),
+            icon?.height?.toString().orEmpty()
         ).joinToString("|")
     }
 
@@ -134,7 +147,18 @@ object OcrState {
                 }.getOrNull()
             }
             val keywords = parts.getOrNull(4).orEmpty().split(";").filter { it.isNotBlank() }
-            OcrRule(id, name, keywords, actions, enabled)
+            val triggerType = TriggerType.fromRaw(parts.getOrNull(5))
+            val iconId = parts.getOrNull(6).orEmpty()
+            val icon = if (iconId.isBlank()) null else IconRef(
+                id = iconId,
+                name = parts.getOrNull(7).orEmpty(),
+                hash = parts.getOrNull(8).orEmpty(),
+                file = parts.getOrNull(9).orEmpty(),
+                threshold = parts.getOrNull(10)?.toFloatOrNull() ?: IconRef.DEFAULT_THRESHOLD,
+                width = parts.getOrNull(11)?.toIntOrNull() ?: 0,
+                height = parts.getOrNull(12)?.toIntOrNull() ?: 0
+            )
+            OcrRule(id, name, keywords, actions, enabled, triggerType, icon)
         }
     }.getOrNull()
 }
