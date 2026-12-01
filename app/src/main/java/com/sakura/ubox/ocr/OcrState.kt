@@ -104,6 +104,9 @@ object OcrState {
     fun setPeriodicEnabled(value: Boolean) {
         if (isPeriodicEnabled == value) return
         isPeriodicEnabled = value
+        // 关闭定时识别时兜底清掉「识别中」：旧帧回调可能迟于停止指令到达，
+        // 否则悬浮窗会一直停在中气泡的「识别中」（实际轮询已停止）。
+        if (!value) setRecognizing(false)
         notifyListeners()
     }
 

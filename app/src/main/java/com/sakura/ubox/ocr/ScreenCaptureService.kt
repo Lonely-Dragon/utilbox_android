@@ -49,6 +49,8 @@ class ScreenCaptureService : Service() {
         liveRoomSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("检测到「点击进入直播间」，已上滑")
+            // 弹窗跳过也是一次切视频，当前视频的 36 秒完播兜底重新计时。
+            scheduleReplayTimeout()
         } else {
             UBoxTaskStateBridge.setStatus("检测到「点击进入直播间」，但无障碍服务未就绪")
         }
@@ -60,7 +62,23 @@ class ScreenCaptureService : Service() {
             UBoxTaskStateBridge.setStatus("视频播完，但无障碍服务未就绪，无法上滑")
         }
         videoEndDetector.reset()
+        OcrState.setVideoFinished(false)
+        // 下一条视频重新开始 36 秒完播兜底计时。
+        scheduleReplayTimeout()
         mainHandler.postDelayed(periodicRunnable, KUAISHOU_REPLAY_INTERVAL_MS)
+    }
+    /** 36 秒兜底：仍未检测到完播就按完播处理，复用同一条「延迟 2 秒上滑」流程。 */
+    private val replayTimeoutRunnable = Runnable {
+        if (!OcrState.isPeriodicEnabled || OcrState.isVideoFinished) return@Runnable
+        if (OcrState.actionMode != OcrState.MODE_KUAISHOU_REPLAY) return@Runnable
+        onVideoFinished("观看已满 36 秒仍未检测到完播，按完播处理")
+    }
+
+    /** 给当前视频安排 36 秒完播兜底计时；上滑切到下一条后重新开始。 */
+    private fun scheduleReplayTimeout() {
+        if (OcrState.actionMode != OcrState.MODE_KUAISHOU_REPLAY) return
+        mainHandler.removeCallbacks(replayTimeoutRunnable)
+        mainHandler.postDelayed(replayTimeoutRunnable, REPLAY_TIMEOUT_MS)
     }
     private val periodicRunnable = object : Runnable {
         override fun run() {
@@ -146,6 +164,7 @@ class ScreenCaptureService : Service() {
     private fun setPeriodicEnabled(enabled: Boolean) {
         mainHandler.removeCallbacks(periodicRunnable)
         mainHandler.removeCallbacks(replaySwipeRunnable)
+        mainHandler.removeCallbacks(replayTimeoutRunnable)
         if (enabled) {
             videoEndDetector.reset()
             OcrState.setVideoFinished(false)
@@ -165,7 +184,11 @@ class ScreenCaptureService : Service() {
             }
             UBoxTaskStateBridge.setStatus("定时识别[$mode]已开启，每 ${interval / 1000} 秒一次")
             periodicRunnable.run()
+            if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) scheduleReplayTimeout()
         } else if (!enabled) {
+            // 立即取消在途取帧并清掉识别中状态，不等旧帧回调。
+            capture?.cancelPendingRequest()
+            OcrState.setRecognizing(false)
             UBoxTaskStateBridge.setStatus("定时识别已关闭")
         }
     }
@@ -207,9 +230,18 @@ class ScreenCaptureService : Service() {
             Log.w(TAG, "requestCaptureFrame: no projection")
             return
         }
+        // 停止定时识别后，丢弃仍在途中的旧帧请求，避免授权/超时回调又把识别结果弹出来。
+        if (!OcrState.isPeriodicEnabled) manager.cancelPendingRequest()
         manager.captureOneFrame(
-            onFrame = { image -> handleFrame(image) },
-            onDelivered = { if (!periodic) finishSingleShot() }
+            onFrame = { image ->
+                // 停止后到达的旧帧直接丢弃，避免继续 OCR / 触发上滑。
+                if (!OcrState.isPeriodicEnabled) {
+                    image.close()
+                    return@captureOneFrame
+                }
+                handleFrame(image)
+            },
+            onDelivered = { if (!periodic && OcrState.isPeriodicEnabled) finishSingleShot() }
         )
     }
 
@@ -288,13 +320,22 @@ class ScreenCaptureService : Service() {
     private fun isLiveRoomPrompt(texts: List<RecognizedText>): Boolean =
         texts.any { it.text.contains("点击进入直播间") }
 
+    /** 检测到视频循环回到开头或兜底超时：停止本轮轮询，2 秒后上滑切下一条。 */
+    private fun onVideoFinished(reason: String) {
+        if (OcrState.isVideoFinished) return
+        OcrState.setVideoFinished(true)
+        mainHandler.removeCallbacks(replayTimeoutRunnable)
+        UBoxTaskStateBridge.setStatus("$reason，2 秒后上滑")
+        if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) {
+            mainHandler.removeCallbacks(periodicRunnable)
+            mainHandler.removeCallbacks(replaySwipeRunnable)
+            mainHandler.postDelayed(replaySwipeRunnable, REPLAY_SWIPE_DELAY_MS)
+        }
+    }
+
     /** 检测到视频循环回到开头：停止本轮轮询，2 秒后上滑切下一条。 */
     private fun onReplayDetected() {
-        OcrState.setVideoFinished(true)
-        UBoxTaskStateBridge.setStatus("检测到视频重播（本条已播完），2 秒后上滑")
-        mainHandler.removeCallbacks(periodicRunnable)
-        mainHandler.removeCallbacks(replaySwipeRunnable)
-        mainHandler.postDelayed(replaySwipeRunnable, REPLAY_SWIPE_DELAY_MS)
+        onVideoFinished("检测到视频重播（本条已播完）")
     }
 
     /** OCR 完成后的回调：按当前动作模式决定是点击、滑动还是停止识别。 */
@@ -347,6 +388,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(periodicRunnable)
         mainHandler.removeCallbacks(replaySwipeRunnable)
+        mainHandler.removeCallbacks(replayTimeoutRunnable)
         OcrState.setPeriodicEnabled(false)
         busy.set(false)
         capture?.release()
@@ -399,6 +441,8 @@ class ScreenCaptureService : Service() {
         private const val KUAISHOU_REPLAY_INTERVAL_MS = 1_000L
         /** 判定重播后延迟多久上滑。 */
         private const val REPLAY_SWIPE_DELAY_MS = 2_000L
+        /** 观看满 36 秒仍未触发完播则按完播处理。 */
+        private const val REPLAY_TIMEOUT_MS = 36_000L
         /** 取帧被暂停时的复查间隔（越短越能快速恢复，但不能太密）。 */
         private const val CAPTURE_SUSPEND_RECHECK_MS = 100L
         /** 直播间口令弹窗检测：OCR 前把画面缩到该比例，降低定时识别开销。 */
