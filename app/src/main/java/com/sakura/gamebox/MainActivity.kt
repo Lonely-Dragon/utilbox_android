@@ -527,7 +527,7 @@ private fun SettingsPage(
                         },
                         enabled = !tokenLoading
                     ) {
-                        Text(if (tokenLoading) "查询中" else "测试")
+                        Text(if (tokenLoading) "查询中" else "验证")
                     }
                 }
 
