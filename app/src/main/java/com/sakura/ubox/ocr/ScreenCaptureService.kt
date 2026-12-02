@@ -40,21 +40,27 @@ class ScreenCaptureService : Service() {
     private var rotation = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private val videoEndDetector = VideoEndDetector()
-    /** 「点击进入直播间口令」弹窗的滑动冷却时间（毫秒），防止弹窗未消失时反复上滑。 */
-    private var liveRoomSwipeCooldownMs = 0L
-    /** 上次为直播间口令跑 OCR 的时间；与逐帧 aHash 检测解耦后独立降频，避免每帧 1.5 秒全屏 OCR 拖垮取帧节奏。 */
+    /** 「识别到口令/短剧后立即上滑」的冷却时间（毫秒），防止同一画面未消失时反复上滑。 */
+    private var instantSwipeCooldownMs = 0L
+    /** 上次为直播间口令/短剧跑 OCR 的时间；与逐帧 aHash 检测解耦后独立降频，避免每帧 1.5 秒全屏 OCR 拖垮取帧节奏。 */
     private var lastLiveRoomOcrMs = 0L
-    private fun swipeUpForLiveRoom() {
-        if (System.currentTimeMillis() < liveRoomSwipeCooldownMs) return
-        liveRoomSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
+
+    /** 识别到特定文字（直播间口令/短剧）后立即上滑，共用冷却防止同一画面反复触发。 */
+    private fun swipeUpImmediately(reason: String) {
+        if (System.currentTimeMillis() < instantSwipeCooldownMs) return
+        instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
         if (UBoxAccessibilityService.requestSwipeUp()) {
-            UBoxTaskStateBridge.setStatus("检测到「点击进入直播间」，已上滑")
-            // 弹窗跳过也是一次切视频，当前视频的 36 秒完播兜底重新计时。
+            UBoxTaskStateBridge.setStatus("$reason，已上滑")
+            // 上滑跳过也是一次切视频，当前视频的 36 秒完播兜底重新计时。
             scheduleReplayTimeout()
         } else {
-            UBoxTaskStateBridge.setStatus("检测到「点击进入直播间」，但无障碍服务未就绪")
+            UBoxTaskStateBridge.setStatus("$reason，但无障碍服务未就绪")
         }
     }
+
+    private fun swipeUpForLiveRoom() = swipeUpImmediately("识别到「进入直播间」")
+
+    private fun swipeUpForShortDrama() = swipeUpImmediately("识别到「短剧」")
     private val replaySwipeRunnable = Runnable {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("视频播完 2 秒后已上滑，切换到下一条")
@@ -282,7 +288,10 @@ class ScreenCaptureService : Service() {
                     lastLiveRoomOcrMs = nowMs
                     ocrEngine?.let { engine ->
                         val texts = engine.recognize(image, LIVE_ROOM_OCR_SCALE)
-                        if (isLiveRoomPrompt(texts)) swipeUpForLiveRoom()
+                        when {
+                            isLiveRoomPrompt(texts) -> swipeUpForLiveRoom()
+                            isShortDramaPrompt(texts) -> swipeUpForShortDrama()
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -307,6 +316,7 @@ class ScreenCaptureService : Service() {
             OcrState.publish(results, match)
             handleOcrResult(match, results)
             if (isLiveRoomPrompt(results)) swipeUpForLiveRoom()
+            else if (isShortDramaPrompt(results)) swipeUpForShortDrama()
         } catch (e: Exception) {
             Log.w(TAG, "OCR frame failed: ${e.message}")
         } finally {
@@ -316,9 +326,13 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /** 画面出现「点击进入直播间」口令弹窗。 */
+    /** 画面出现「点击进入直播间」/「进入直播间」口令弹窗。 */
     private fun isLiveRoomPrompt(texts: List<RecognizedText>): Boolean =
-        texts.any { it.text.contains("点击进入直播间") }
+        texts.any { it.text.contains("进入直播间") }
+
+    /** OCR 识别到「短剧」字样（标题/标签/入口），直接上滑跳过。 */
+    private fun isShortDramaPrompt(texts: List<RecognizedText>): Boolean =
+        texts.any { it.text.contains("短剧") }
 
     /** 检测到视频循环回到开头或兜底超时：停止本轮轮询，2 秒后上滑切下一条。 */
     private fun onVideoFinished(reason: String) {
