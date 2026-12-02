@@ -1,5 +1,7 @@
 package com.sakura.gamebox.ocr
 
+import com.sakura.gamebox.team.TeamSettingsStore
+
 /**
  * 一条 OCR 识别结果：文字 + 它在屏幕上的包围盒（屏幕绝对像素坐标）。
  */
@@ -102,7 +104,9 @@ data class OcrRule(
         val text = normalize(rawText)
         if (text.isEmpty()) return false
         return keywords.any { keyword ->
-            val key = normalize(keyword)
+            // 队伍占位符（{teams} / {levelN} …）在匹配时展开：改「队伍」页的设置后
+            // 下一轮就生效，不必重新绑定脚本。
+            val key = normalize(TeamSettingsStore.expand(keyword))
             key.isNotEmpty() && matchesKeyword(text, key)
         }
     }

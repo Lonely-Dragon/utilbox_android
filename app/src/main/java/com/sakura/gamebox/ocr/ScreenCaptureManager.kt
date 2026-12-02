@@ -47,9 +47,21 @@ class ScreenCaptureManager(
     @Volatile
     private var pendingDelivered: (() -> Unit)? = null
 
+    /**
+     * 取帧彻底失败（超时且连缓冲帧都没有）时的回调。
+     * 脚本循环靠它推进下一轮——少了它，一次没取到帧就会静默卡死。
+     */
+    @Volatile
+    private var pendingTimeout: (() -> Unit)? = null
+
     /** 最近一次收到真实帧的时间（elapsedRealtime），用于检测虚拟屏是否停帧。 */
     @Volatile
     private var lastFrameElapsedMs = 0L
+
+    /** 当前虚拟屏输出尺寸/密度，用于判断方向变化时是否只需 resize。 */
+    private var currentWidth = 0
+    private var currentHeight = 0
+    private var currentDensity = 0
 
     /** 投影被系统/用户停止时的回调（例如用户点了「停止投放」）。 */
     @Volatile
@@ -101,21 +113,10 @@ class ScreenCaptureManager(
         // 否则 acquireLatestImage() 抛 UnsupportedOperationException（0x1 vs 0x23）。
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
         imageReader = reader
-        reader.setOnImageAvailableListener({ r ->
-            // 必须持续 acquire 空闲帧：ImageReader 只有 MAX_IMAGES 个 buffer，若消费者
-            // 长期不 acquire，生产者（VirtualDisplay）会 buffer 耗尽而彻底停帧，
-            // 实测从 77fps 掉到 0fps，连 acquireLatestImage() 兜底都拿不到帧。
-            //
-            // 注意这不是「OCR 循环」：持续 acquire 只是为了维持 buffer 流转（心跳），
-            // 业务上一次点击只识别一次——只有 capturing=true（用户点了 OCR）时
-            // settleFrame 才把这帧交给 onFrame；其余帧在 CAS 失败时直接 close 丢弃。
-            // 运行在 HandlerThread 上：任何未捕获异常都会杀掉整个进程，必须整体兜住。
-            val image = runCatching { r.acquireLatestImage() }.getOrNull()
-            if (image != null) {
-                lastFrameElapsedMs = SystemClock.elapsedRealtime()
-                settleFrame(image, deliver = true)
-            }
-        }, handler)
+        currentWidth = width
+        currentHeight = height
+        currentDensity = density
+        reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
 
         try {
             virtualDisplay = projection.createVirtualDisplay(
@@ -138,7 +139,71 @@ class ScreenCaptureManager(
     }
 
     /**
-     * 统一结算一帧。由 [setOnImageAvailableListener] 的回调或超时兜底二选一触发，
+     * 方向/分辨率变化时复用同一个 MediaProjection 令牌换一块新的输出面。
+     *
+     * Android 14+ 明确禁止对同一个 MediaProjection 多次调用 createVirtualDisplay
+     * （实测抛 SecurityException: Don't take multiple captures ...），所以只能：
+     * [VirtualDisplay.resize] 改尺寸 → 摘掉旧输出面 → 挂新建的同尺寸 ImageReader。
+     * 必须先 resize 再换面：先摘面会让虚拟屏停在旧面上，新面一个 buffer 都收不到。
+     *
+     * @return true = 已按新尺寸就绪，可继续复用令牌；false = 投影已失效，调用方需重新授权。
+     */
+    fun resize(width: Int, height: Int, density: Int): Boolean {
+        val display = virtualDisplay ?: return false
+        val handler = workerHandler ?: return false
+        if (width == currentWidth && height == currentHeight && density == currentDensity) return true
+        val oldReader = imageReader
+        val reader = try {
+            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
+        } catch (e: Exception) {
+            Log.w(TAG, "resize: create ImageReader failed: ${e.message}", e)
+            return false
+        }
+        reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
+        return try {
+            display.resize(width, height, density)
+            // resize 之后再重新挂面：先断后连，让 SurfaceFlinger 按新尺寸重建生产者连接。
+            display.setSurface(null)
+            display.setSurface(reader.surface)
+            imageReader = reader
+            currentWidth = width
+            currentHeight = height
+            currentDensity = density
+            // 新面出帧前不能把「长时间无帧」误判成投影失效。
+            lastFrameElapsedMs = SystemClock.elapsedRealtime()
+            oldReader?.setOnImageAvailableListener(null, null)
+            runCatching { oldReader?.close() }
+            Log.d(TAG, "virtual display resized to ${width}x$height@$density (token reused)")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "resize failed: ${e.message}", e)
+            runCatching { reader.close() }
+            false
+        }
+    }
+
+    /**
+     * 常驻 ImageReader 的帧回调：只做 buffer 心跳 + 有请求时结算。
+     *
+     * 必须持续 acquire 空闲帧：ImageReader 只有 MAX_IMAGES 个 buffer，若消费者长期不 acquire，
+     * 生产者（VirtualDisplay）会 buffer 耗尽而彻底停帧，实测从 77fps 掉到 0fps，
+     * 连 acquireLatestImage() 兜底都拿不到帧。
+     *
+     * 注意这不是「OCR 循环」：持续 acquire 只是为了维持 buffer 流转（心跳），
+     * 业务上一次点击只识别一次——只有 capturing=true（用户点了 OCR）时
+     * settleFrame 才把这帧交给 onFrame；其余帧在 CAS 失败时直接 close 丢弃。
+     * 运行在 HandlerThread 上：任何未捕获异常都会杀掉整个进程，必须整体兜住。
+     */
+    private fun onImageAvailable(reader: ImageReader) {
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+        if (image != null) {
+            lastFrameElapsedMs = SystemClock.elapsedRealtime()
+            settleFrame(image, deliver = true)
+        }
+    }
+
+    /**
+     * 统一结算一帧。由 [onImageAvailable] 的帧回调或超时兜底二选一触发，
      * 用 CAS 保证同一请求只结算一次，从而同时避免重复回调和标志泄漏。
      */
     private fun settleFrame(image: Image?, deliver: Boolean) {
@@ -150,8 +215,11 @@ class ScreenCaptureManager(
         }
         val cb = pendingFrame
         pendingFrame = null
+        val timeoutCb = pendingTimeout
+        pendingTimeout = null
+        val gotFrame = image != null && cb != null
         try {
-            if (image != null && cb != null) cb(image)
+            if (gotFrame) cb?.invoke(image!!)
         } catch (e: Exception) {
             Log.w(TAG, "frame callback failed: ${e.message}", e)
         } catch (t: Throwable) {
@@ -162,7 +230,13 @@ class ScreenCaptureManager(
         val delivered = pendingDelivered
         pendingDelivered = null
         // 只有真正拿到帧并识别后才弹结果框；超时复位不弹空框。
-        if (deliver && image != null) runCatching { delivered?.invoke() }
+        if (gotFrame && deliver) {
+            runCatching { delivered?.invoke() }
+        } else if (!gotFrame) {
+            // 一帧都没拿到：必须通知调用方（脚本循环据此决定重试还是重新授权），
+            // 否则 onDelivered 永远不会触发，循环就此静默停摆。
+            runCatching { timeoutCb?.invoke() }
+        }
     }
 
     /**
@@ -171,7 +245,8 @@ class ScreenCaptureManager(
      */
     fun captureOneFrame(
         onFrame: (image: Image) -> Unit,
-        onDelivered: () -> Unit
+        onDelivered: () -> Unit,
+        onTimeout: (() -> Unit)? = null
     ) {
         val reader = imageReader
         val handler = workerHandler
@@ -184,10 +259,12 @@ class ScreenCaptureManager(
         if (capturing.get() && capturing.compareAndSet(true, false)) {
             pendingFrame = null
             pendingDelivered = null
+            pendingTimeout = null
         }
         handler.removeCallbacks(frameTimeout)
         pendingFrame = onFrame
         pendingDelivered = onDelivered
+        pendingTimeout = onTimeout
         capturing.set(true)
         handler.postDelayed(frameTimeout, FRAME_TIMEOUT_MS)
         Log.d(TAG, "captureOneFrame: waiting for one frame (single shot)")
@@ -214,6 +291,7 @@ class ScreenCaptureManager(
         imageReader = null
         pendingFrame = null
         pendingDelivered = null
+        pendingTimeout = null
 
         val proj = projection
         val cb = projectionCallback
@@ -224,6 +302,9 @@ class ScreenCaptureManager(
         projection = null
         onProjectionStopped = null
         lastFrameElapsedMs = 0L
+        currentWidth = 0
+        currentHeight = 0
+        currentDensity = 0
         workerThread?.quitSafely()
         workerThread = null
         workerHandler = null

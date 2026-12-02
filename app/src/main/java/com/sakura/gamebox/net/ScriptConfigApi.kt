@@ -90,6 +90,21 @@ object ScriptConfigApi {
         val rulesArray = optJSONArray("rules")
         val rules = if (rulesArray == null) emptyList() else
             (0 until rulesArray.length()).map { i -> rulesArray.getJSONObject(i) }
+        // 图标相关：后端把脚本涉及的图标挂在两个字段上——
+        // image_names（名称列表，与图标库 name 对应）和 icons（解析后的图标对象数组）。
+        // 二者都可能缺省，客户端按「有哪个用哪个」处理。
+        val imageNamesArray = optJSONArray("image_names")
+        val imageNames = if (imageNamesArray == null) emptyList() else
+            (0 until imageNamesArray.length()).mapNotNull { i ->
+                imageNamesArray.optString(i).trim().takeIf { it.isNotEmpty() }
+            }
+        val iconsArray = optJSONArray("icons")
+        val icons = if (iconsArray == null) emptyList() else
+            (0 until iconsArray.length()).mapNotNull { i ->
+                iconsArray.optJSONObject(i) ?: iconsArray.optString(i)
+                    .takeIf { it.isNotBlank() }
+                    ?.let { JSONObject().put("name", it) }
+            }
         return ScriptConfig(
             id = optString("id"),
             name = optString("name"),
@@ -102,6 +117,8 @@ object ScriptConfigApi {
             loopDelay = optInt("loop_delay", 800),
             announcement = optString("announcement"),
             extra = optJSONObject("extra")?.toString().orEmpty(),
+            imageNames = imageNames,
+            icons = icons,
             rules = rules,
             version = optInt("version"),
             updatedAt = optStringOrNull("updated_at")
@@ -141,6 +158,10 @@ data class ScriptConfig(
     val loopDelay: Int = 800,
     val announcement: String = "",
     val extra: String = "",
+    /** 识别图像名称列表（与图标库 name 对应），空表示脚本不涉及图标。 */
+    val imageNames: List<String> = emptyList(),
+    /** 后端解析后的图标对象（id/name/hash/file/width/height 等）；缺省时按 imageNames 推断。 */
+    val icons: List<JSONObject> = emptyList(),
     val rules: List<JSONObject> = emptyList(),
     val version: Int = 0,
     val updatedAt: String? = null

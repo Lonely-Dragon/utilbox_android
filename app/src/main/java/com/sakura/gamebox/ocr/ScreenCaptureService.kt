@@ -21,6 +21,7 @@ import com.sakura.gamebox.GameboxTaskState
 import com.sakura.gamebox.MainActivity
 import com.sakura.gamebox.R
 import com.sakura.gamebox.net.RemoteLog
+import com.sakura.gamebox.team.TeamSettingsStore
 import com.sakura.gamebox.net.ScriptConfigStore
 import com.sakura.gamebox.service.GameboxAccessibilityService
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +50,10 @@ class ScreenCaptureService : android.app.Service() {
 
     /** 脚本循环轮次，仅用于日志定位。 */
     private var scriptRound = 0L
+
+    /** 连续「一帧都没取到」的次数：达到阈值说明虚拟屏已经不出画面，只能重新授权。 */
+    @Volatile
+    private var frameTimeoutCount = 0
 
     /** 脚本运行调度（主线程派发手势，工作线程外只做 post）。 */
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -148,23 +153,49 @@ class ScreenCaptureService : android.app.Service() {
         Log.d(TAG, "projection prepared (resident): ${screenWidth}x${screenHeight}, rotation=$rotation")
     }
 
+    /**
+     * 投影是否还能复用：方向/分辨率变化就地 resize（令牌不换），
+     * 只有 resize 失败或长时间无帧才需要重新授权。
+     */
     private fun needsReauthorization(): Boolean {
+        if (!syncDisplayGeometry()) return true
+        if (capture?.isFrameStale(FRAME_STALE_MS) == true) {
+            Log.w(TAG, "needsReauthorization: virtual display frame stale > ${FRAME_STALE_MS}ms")
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 把常驻虚拟屏对齐到当前真实屏幕：方向/分辨率变了只 resize，不再弹授权框。
+     *
+     * @return false 表示投影已不可用（resize 抛错），调用方应走重新授权。
+     */
+    private fun syncDisplayGeometry(): Boolean {
+        val manager = capture ?: return false
         @Suppress("DEPRECATION")
         val display = (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         display.getRealMetrics(metrics)
-        val sizeChanged = metrics.widthPixels != screenWidth || metrics.heightPixels != screenHeight ||
-            display.rotation != rotation
-        if (sizeChanged) {
-            Log.d(TAG, "needsReauthorization: orientation/size changed")
-            return true
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+        val currentRotation = display.rotation
+        if (width == screenWidth && height == screenHeight && currentRotation == rotation) return true
+        Log.d(
+            TAG,
+            "display changed: ${screenWidth}x$screenHeight rot=$rotation -> ${width}x$height rot=$currentRotation, resizing"
+        )
+        if (!manager.resize(width, height, density)) {
+            Log.w(TAG, "syncDisplayGeometry: resize failed, projection needs re-authorization")
+            return false
         }
-        if (capture?.isFrameStale(6000L) == true) {
-            Log.w(TAG, "needsReauthorization: virtual display frame stale > 6s")
-            return true
-        }
-        return false
+        screenWidth = width
+        screenHeight = height
+        densityDpi = density
+        rotation = currentRotation
+        return true
     }
 
     /** 单次 OCR：截一帧 → 识别 → 弹框展示结果。 */
@@ -247,14 +278,16 @@ class ScreenCaptureService : android.app.Service() {
         val ruleCount = OcrState.rules.size
         isScriptRunning = true
         scriptRound = 0L
+        frameTimeoutCount = 0
         isDispatchingActions = false
         OcrState.setEnabled(true)
         GameboxTaskState.setStatus("脚本开始运行")
-        Log.d(TAG, "script loop started: $ruleCount rules")
+        val teamSummary = TeamSettingsStore.summary()
+        Log.d(TAG, "script loop started: $ruleCount rules, $teamSummary")
         RemoteLog.setActivationCode(ScriptConfigStore.activationCode)
         RemoteLog.log(
             RemoteLog.ACTION_SCRIPT,
-            "脚本开始：$ruleCount 条规则，轮间隔 ${ScriptConfigStore.loopDelayMs}ms"
+            "脚本开始：$ruleCount 条规则，轮间隔 ${ScriptConfigStore.loopDelayMs}ms，$teamSummary"
         )
         mainHandler.removeCallbacks(scriptRunnable)
         scriptRunnable.run()
@@ -264,6 +297,7 @@ class ScreenCaptureService : android.app.Service() {
         if (!isScriptRunning) return
         isScriptRunning = false
         isDispatchingActions = false
+        frameTimeoutCount = 0
         OcrState.setEnabled(false)
         mainHandler.removeCallbacks(scriptRunnable)
         mainHandler.removeCallbacksAndMessages(ACTION_TOKEN)
@@ -283,18 +317,66 @@ class ScreenCaptureService : android.app.Service() {
             isScriptRunning = false
             return
         }
+        // 游戏过程中转屏/改分辨率：resize 复用同一令牌，不打断脚本。
+        if (!syncDisplayGeometry()) {
+            Log.w(TAG, "script loop aborted: projection cannot be resized")
+            GameboxTaskState.setStatus("截屏投影失效，请重新开始脚本")
+            capture?.release()
+            capture = null
+            isRunning = false
+            captureReady = false
+            isScriptRunning = false
+            return
+        }
         manager.captureOneFrame(
-            onFrame = { image -> handleScriptFrame(image) },
-            onDelivered = {
-                if (isScriptRunning && !isDispatchingActions) {
-                    // 轮间隔取远程脚本配置的 loop_delay，避免写死在客户端。
-                    mainHandler.postDelayed(
-                        scriptRunnable,
-                        ScriptConfigStore.loopDelayMs.coerceAtLeast(100L)
-                    )
-                }
-            }
+            onFrame = { image ->
+                frameTimeoutCount = 0
+                handleScriptFrame(image)
+            },
+            onDelivered = { scheduleNextScriptRound(ScriptConfigStore.loopDelayMs) },
+            onTimeout = { onScriptFrameTimeout() }
         )
+    }
+
+    /** 排下一轮；轮间隔取远程脚本配置的 loop_delay，避免写死在客户端。 */
+    private fun scheduleNextScriptRound(delayMs: Long) {
+        if (isScriptRunning && !isDispatchingActions) {
+            mainHandler.postDelayed(scriptRunnable, delayMs.coerceAtLeast(100L))
+        }
+    }
+
+    /**
+     * 一次取帧彻底失败（3 秒超时且连缓冲帧都没有）。
+     * 以前这条路径既不回调 onFrame 也不回调 onDelivered，下一轮永远不会被排上，
+     * isScriptRunning 却还是 true —— 表现就是「跑到某一轮突然不动了」。
+     * 现在：先短延时重试一次；连续 [MAX_FRAME_TIMEOUTS] 次取不到帧就认定虚拟屏已停止出画，
+     * 释放投影并重新请求授权，脚本会自动接着跑。
+     */
+    private fun onScriptFrameTimeout() {
+        if (!isScriptRunning) return
+        frameTimeoutCount++
+        Log.w(TAG, "script frame timeout #$frameTimeoutCount: no frame from projection")
+        if (frameTimeoutCount < MAX_FRAME_TIMEOUTS) {
+            GameboxTaskState.setStatus("第${scriptRound}轮：取帧超时，重试中")
+            scheduleNextScriptRound(FRAME_RETRY_DELAY_MS)
+            return
+        }
+        frameTimeoutCount = 0
+        GameboxTaskState.setStatus("截屏无画面，正在重新授权…")
+        mainHandler.post {
+            if (!isScriptRunning) return@post
+            Log.w(TAG, "projection stopped producing frames; releasing and re-authorizing")
+            isScriptRunning = false
+            isDispatchingActions = false
+            OcrState.setEnabled(false)
+            OcrState.setCapturing(false)
+            mainHandler.removeCallbacks(scriptRunnable)
+            capture?.release()
+            capture = null
+            isRunning = false
+            captureReady = false
+            CapturePermissionActivity.launch(this, captureNow = false, runScript = true)
+        }
     }
 
     private fun handleScriptFrame(image: Image) {
@@ -510,6 +592,18 @@ class ScreenCaptureService : android.app.Service() {
         private const val NOTIFICATION_ID = 1002
         private const val ACTION_TOKEN = "script_action"
         private const val ACTION_GAP_MS = 150L
+
+        /**
+         * 判定虚拟屏彻底停帧的阈值。静止画面（无内容更新）本来就不产帧，
+         * 阈值太小会把「画面没变」误判成「投影已死」而白白弹一次授权框。
+         */
+        private const val FRAME_STALE_MS = 30_000L
+
+        /** 连续取帧失败多少次后判定投影失效、需要重新授权。 */
+        private const val MAX_FRAME_TIMEOUTS = 2
+
+        /** 取帧失败后的重试间隔（比 loop_delay 短，尽快确认是不是真的没画面）。 */
+        private const val FRAME_RETRY_DELAY_MS = 500L
         const val ACTION_START = "com.sakura.gamebox.ocr.START"
         const val ACTION_CAPTURE = "com.sakura.gamebox.ocr.CAPTURE"
         const val ACTION_STOP = "com.sakura.gamebox.ocr.STOP"

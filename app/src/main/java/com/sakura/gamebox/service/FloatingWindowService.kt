@@ -290,7 +290,7 @@ class FloatingWindowService : Service() {
     /** 日志条：不拦截触摸，位置始终跟随气泡中心。 */
     private fun addStatusView(menu: RadialMenuView) {
         val tv = TextView(this).apply {
-            text = GameboxTaskState.statusText
+            text = GameboxTaskState.displayText()
             textSize = 11f
             setTextColor(Color.WHITE)
             gravity = android.view.Gravity.CENTER
@@ -301,7 +301,7 @@ class FloatingWindowService : Service() {
                 setColor(Color.parseColor("#CC263238"))
                 cornerRadius = dp(10).toFloat()
             }
-            visibility = if (GameboxTaskState.statusText == "空闲") View.GONE else View.VISIBLE
+            visibility = if (GameboxTaskState.displayText().isEmpty()) View.GONE else View.VISIBLE
         }
         statusView = tv
         statusParams = WindowManager.LayoutParams(
@@ -325,11 +325,15 @@ class FloatingWindowService : Service() {
     private fun refreshStatusView() {
         val tv = statusView ?: return
         if (!::statusParams.isInitialized) return
-        val text = GameboxTaskState.statusText
-        val show = text.isNotEmpty() && text != "空闲"
+        val text = GameboxTaskState.displayText()
+        val show = text.isNotEmpty()
         tv.text = text
         tv.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
+        // 窗口若被系统回收（长时间无交互、切后台）就重新挂回去，保证日志条常驻。
+        if (tv.parent == null) {
+            runCatching { windowManager.addView(tv, statusParams) }
+        }
 
         tv.post {
             val w = if (tv.width > 0) tv.width else tv.measuredWidth

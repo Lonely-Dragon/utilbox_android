@@ -12,26 +12,39 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.sakura.gamebox.net.RemoteLog
 import com.sakura.gamebox.net.ScriptConfigApi
 import com.sakura.gamebox.net.ScriptBrief
 import com.sakura.gamebox.net.ScriptConfigStore
+import com.sakura.gamebox.net.ScriptIcons
 import com.sakura.gamebox.net.ScriptRuleParser
 import com.sakura.gamebox.ocr.IconTemplateStore
 import com.sakura.gamebox.ocr.OcrState
 import com.sakura.gamebox.ocr.ScreenCaptureService
 import com.sakura.gamebox.service.FloatingWindowService
+import com.sakura.gamebox.team.TeamSettingsStore
 import com.sakura.gamebox.util.AccessibilityPermission
 import com.sakura.gamebox.ui.theme.GameboxTheme
 
@@ -73,6 +86,7 @@ class MainActivity : ComponentActivity() {
         OcrState.init(this)
         ScriptConfigStore.init(this)
         IconTemplateStore.init(this)
+        TeamSettingsStore.init(this)
         targetPage.value = pageFromIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_SWITCH_SCRIPT, false) == true) {
             switchScriptRequest.value = 1
@@ -116,7 +130,8 @@ class MainActivity : ComponentActivity() {
             showAccessibilityDialog.value = true
         }
         startFloatingServiceIfReady()
-        // App 打开后请求一次录屏授权并常驻，之后点 OCR 不再弹窗。
+        // App 打开后请求一次录屏授权并常驻：令牌在进程存活期内复用，
+        // 之后点「开始」跑脚本不再弹窗；只有转屏/改分辨率时用 VirtualDisplay.resize() 就地适配。
         requestResidentCaptureIfNeeded()
     }
 
@@ -135,7 +150,7 @@ class MainActivity : ComponentActivity() {
         floatingRunning.value = FloatingWindowService.isRunning
     }
 
-    /** App 打开时请求一次录屏授权并让服务常驻；本次进程内只弹一次，之后点 OCR 直接复用。 */
+    /** App 打开时请求一次录屏授权并让服务常驻；本次进程内只弹一次，之后点 OCR/开始直接复用。 */
     private fun requestResidentCaptureIfNeeded() {
         if (residentCaptureRequested || ScreenCaptureService.isRunning) return
         residentCaptureRequested = true
@@ -256,13 +271,16 @@ private fun ControlPanel(
                 modifier = Modifier.padding(innerPadding),
                 switchRequest = switchScriptRequest
             )
+
+            AppPage.Team -> TeamPage(modifier = Modifier.padding(innerPadding))
         }
     }
 }
 
 enum class AppPage(val title: String) {
     Permission("权限"),
-    Settings("设置")
+    Settings("设置"),
+    Team("队伍")
 }
 
 @Composable
@@ -385,25 +403,30 @@ private fun SettingsPage(
         appliedName = ""
         fetchResult = "正在获取「${script.name}」..."
         scope.launch {
-            runCatching { ScriptConfigApi.getConfig(script.id, code) }
-                .onSuccess { config ->
-                    val rules = ScriptRuleParser.parse(config.rules)
+            runCatching {
+                val config = ScriptConfigApi.getConfig(script.id, code)
+                // 拉脚本时把涉及的图标一起拉下来：先按 icons / image_names 建名称索引，
+                // 再解析规则（图标规则要按名称找到对应引用），最后一次性下载 + 加载成模板。
+                val iconIndex = ScriptIcons.index(config)
+                val rules = ScriptRuleParser.parse(config.rules, iconIndex)
+                val iconReport = ScriptIcons.loadFor(config, rules)
+                Triple(config, rules, iconReport)
+            }
+                .onSuccess { (config, rules, iconReport) ->
                     OcrState.setRules(rules)
                     ScriptConfigStore.scriptApplied = true
                     ScriptConfigStore.appliedScriptName = config.name
                     ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
                     ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()
                     appliedName = config.name
-                    fetchResult = "已切换为「${config.name}」：${rules.size} 条规则"
-                    // 图标规则需要先把模板下载并加载成 Mat，否则首轮匹配全部跳过。
-                    val icons = IconTemplateStore.preload(rules)
-                    if (icons > 0) fetchResult += "（已加载 $icons 个图标模板）"
+                    fetchResult = "已切换为「${config.name}」：${rules.size} 条规则，" +
+                        iconReport.describe()
                     // 远程日志通道需要激活码才能上报，绑定成功即生效。
                     RemoteLog.setActivationCode(code)
                     RemoteLog.log(
                         RemoteLog.ACTION_BIND,
-                        "绑定脚本「${config.name}」：${rules.size} 条规则，图标模板 $icons 个，" +
-                            "轮间隔 ${config.loopDelay}ms"
+                        "绑定脚本「${config.name}」：${rules.size} 条规则，" +
+                            "${iconReport.describe()}，轮间隔 ${config.loopDelay}ms"
                     )
                 }
                 .onFailure {
@@ -427,6 +450,7 @@ private fun SettingsPage(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -590,6 +614,198 @@ private fun SettingsPage(
         }
     }
 }
+/**
+ * 「队伍」页：每支队伍一行 —— 队伍名 + 叛军等级输入框 + 参与勾选框。
+ *
+ * - 「叛军等级」填 0 或留空 = 该队不参与，输入框下方即时显示当前状态；
+ * - 勾选框决定该队是否参与脚本，取消勾选的队伍整轮都会被跳过。
+ *
+ * 所有改动即时写盘（[TeamSettingsStore]），脚本每轮读的是最新值；
+ * 规则里的 {teams} / {levelN} 等占位符在解析时按这里的值替换。
+ */
+@Composable
+private fun TeamPage(modifier: Modifier = Modifier) {
+    val saved = remember { TeamSettingsStore.settings() }
+    // 输入框用字符串保存，允许中途清空（空串按 0 处理），避免输入 9 时被强制回填成 0。
+    var levels by remember {
+        mutableStateOf(saved.map { if (it.targetLevel > 0) it.targetLevel.toString() else "" })
+    }
+    var checked by remember { mutableStateOf(saved.map { it.participating }) }
+
+    fun levelOf(index: Int): Int = levels[index].toIntOrNull() ?: 0
+
+    val activeTeams = (1..TeamSettingsStore.TEAM_COUNT).filter { checked[it - 1] && levelOf(it - 1) > 0 }
+    val summary = if (activeTeams.isEmpty()) {
+        "当前没有队伍参与脚本（请勾选队伍并填写非 0 等级）"
+    } else {
+        "当前参与脚本：" + activeTeams.joinToString("，") { "队伍$it（${levelOf(it - 1)}级）" }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("队伍", style = MaterialTheme.typography.headlineMedium)
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("队伍与目标等级", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "填「叛军等级」并勾选参与脚本的队伍；等级 0 或未勾选 = 该队不参与。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                for (index in 1..TeamSettingsStore.TEAM_COUNT) {
+                    val level = levelOf(index - 1)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // 队伍名与勾选框都用 44dp 高的盒子居中，和输入框同高对齐。
+                        Box(
+                            modifier = Modifier
+                                .width(48.dp)
+                                .height(44.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Text("队伍$index", style = MaterialTheme.typography.bodyLarge)
+                        }
+                        // 输入框 + 下方状态提示；提示跟着等级走，不再挤在输入框右侧。
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            CompactLevelField(
+                                value = levels[index - 1],
+                                onValueChange = { input ->
+                                    val digits = input.filter { it.isDigit() }.take(3)
+                                    levels = levels.toMutableList().also { it[index - 1] = digits }
+                                    TeamSettingsStore.setTargetLevel(index, digits.toIntOrNull() ?: 0)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = if (level > 0) "找 $level 级叛军残党" else "不参与",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (level > 0)
+                                    MaterialTheme.colorScheme.primary
+                                else
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        // 点击整块区域都能切换，Checkbox 自身不重复处理点击，避免一次点击翻两次。
+                        Box(
+                            modifier = Modifier
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    val value = !checked[index - 1]
+                                    checked = checked.toMutableList().also { it[index - 1] = value }
+                                    TeamSettingsStore.setParticipating(index, value)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Checkbox(
+                                checked = checked[index - 1],
+                                onCheckedChange = null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("脚本取值", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (activeTeams.isEmpty())
+                        MaterialTheme.colorScheme.error
+                    else
+                        MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "脚本规则可用占位符：{teams} 勾选队伍、{active_teams} 参与队伍、" +
+                        "{levels} 目标等级、{level1}~{level6} 单队等级。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 紧凑版数字输入框：固定 [height] 高（默认 44dp，比 Material 默认 56dp 矮），
+ * 聚焦时描边变主题色，空值显示占位提示，用于队伍等级这类「一行多框」的密集布局。
+ */
+@Composable
+private fun CompactLevelField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 44.dp
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val borderColor = if (focused) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outline
+    }
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier
+            .height(height)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp),
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        interactionSource = interactionSource,
+        decorationBox = { innerTextField ->
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        "叛军等级",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                innerTextField()
+            }
+        }
+    )
+}
+
 @Composable
 private fun PermissionCard(
     title: String,
@@ -642,6 +858,17 @@ object GameboxTaskState {
     var statusText: String = "空闲"
         private set
 
+    /** 最近一条非「空闲」的状态：脚本停止后日志条继续常驻展示它，而不是直接消失。 */
+    @Volatile
+    private var lastActiveText: String = ""
+
+    /**
+     * 日志条要展示的文案。
+     * 运行中就是当前状态；停止（空闲）后回退到最后一条日志，保证日志条常驻不闪退。
+     */
+    fun displayText(): String =
+        if (statusText == "空闲") lastActiveText else statusText
+
     /** 供日志面板展示的最近若干行（内存，不持久化）。 */
     fun getLogText(limit: Int = 12): String = synchronized(statusHistory) {
         if (statusHistory.isEmpty()) "暂无日志" else statusHistory.takeLast(limit).joinToString("\n")
@@ -654,6 +881,7 @@ object GameboxTaskState {
             resetStatusLocked()
         }
         statusText = text
+        if (text.isNotEmpty() && text != "空闲") lastActiveText = text
         statusDisplayCount += 1
         synchronized(statusHistory) {
             statusHistory.addLast(text)

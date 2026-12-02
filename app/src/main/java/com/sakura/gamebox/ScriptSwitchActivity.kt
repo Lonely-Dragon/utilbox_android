@@ -9,6 +9,7 @@ import androidx.lifecycle.lifecycleScope
 import com.sakura.gamebox.net.ScriptBrief
 import com.sakura.gamebox.net.ScriptConfigApi
 import com.sakura.gamebox.net.ScriptConfigStore
+import com.sakura.gamebox.net.ScriptIcons
 import com.sakura.gamebox.net.ScriptRuleParser
 import com.sakura.gamebox.ocr.IconTemplateStore
 import com.sakura.gamebox.ocr.OcrState
@@ -104,23 +105,25 @@ class ScriptSwitchActivity : ComponentActivity() {
                 ScriptConfigStore.appliedScriptName = ""
 
                 val config = ScriptConfigApi.getConfig(script.id, code)
-                val rules = ScriptRuleParser.parse(config.rules)
+                // 拉脚本配置的同时把脚本涉及的图标一起拉下来（下载 + 加载成模板），
+                // 否则第一个图标规则执行时才去下载，首轮必然跳过。
+                val iconIndex = ScriptIcons.index(config)
+                val rules = ScriptRuleParser.parse(config.rules, iconIndex)
+                val iconReport = ScriptIcons.loadFor(config, rules)
                 OcrState.setRules(rules)
                 ScriptConfigStore.scriptApplied = true
                 ScriptConfigStore.appliedScriptName = config.name
                 ScriptConfigStore.selectedScriptId = script.id
                 ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
                 ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()
-                // 图标规则要先把模板下载并加载成 Mat，否则运行时全部跳过。
-                IconTemplateStore.preload(rules)
-                rules.size
+                rules.size to iconReport
             }
             progressDialog?.dismiss()
             result
-                .onSuccess { count ->
+                .onSuccess { (count, iconReport) ->
                     Toast.makeText(
                         this@ScriptSwitchActivity,
-                        "已切换为「${script.name}」：$count 条规则",
+                        "已切换为「${script.name}」：$count 条规则，${iconReport.describe()}",
                         Toast.LENGTH_SHORT
                     ).show()
                     finish()
