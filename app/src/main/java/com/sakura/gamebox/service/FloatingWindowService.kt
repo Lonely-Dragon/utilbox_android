@@ -122,11 +122,21 @@ class FloatingWindowService : Service() {
     private var dragThreshold = 0
     private var bubbleDragging = false
 
+    /** 日志条每次状态更新只展示该时长，随后自动隐藏，避免长期遮挡游戏画面。 */
+    private val statusHideHandler = Handler(Looper.getMainLooper())
+    private val statusHideRunnable = Runnable {
+        if (!logPanelShown) statusView?.visibility = View.GONE
+    }
+    private fun scheduleStatusHide() {
+        statusHideHandler.removeCallbacks(statusHideRunnable)
+        statusHideHandler.postDelayed(statusHideRunnable, STATUS_VISIBLE_MS)
+    }
+
     /** 主按钮状态变化时同步状态条文案与显隐，并刷新菜单按钮文案（开始/停止）。 */
-    private val statusListener: (String) -> Unit = { text ->
+    private val statusListener: (String) -> Unit = { _ ->
         statusView?.post {
-            statusView?.text = text
-            refreshStatusView()
+            statusView?.text = GameboxTaskState.displayText()
+            refreshStatusView(show = true)
         }
         logPanelView?.post { refreshLogPanelText() }
         radialMenu?.post { radialMenu?.refreshItems() }
@@ -301,7 +311,7 @@ class FloatingWindowService : Service() {
                 setColor(Color.parseColor("#CC263238"))
                 cornerRadius = dp(10).toFloat()
             }
-            visibility = if (GameboxTaskState.displayText().isEmpty()) View.GONE else View.VISIBLE
+            visibility = View.GONE
         }
         statusView = tv
         statusParams = WindowManager.LayoutParams(
@@ -318,19 +328,23 @@ class FloatingWindowService : Service() {
             y = (bubbleCenterY + menu.collapsedSize / 2f + dp(6) - overlayInsetY).toInt()
         }
         runCatching { windowManager.addView(tv, statusParams) }
-        tv.post { refreshStatusView() }
+        tv.post { refreshStatusView(show = GameboxTaskState.displayText().isNotEmpty()) }
     }
 
     /** 更新日志条文案与位置（跟随气泡、靠近左右边缘时自动收拢）。 */
-    private fun refreshStatusView() {
+    private fun refreshStatusView(show: Boolean = false) {
         val tv = statusView ?: return
         if (!::statusParams.isInitialized) return
         val text = GameboxTaskState.displayText()
-        val show = text.isNotEmpty()
         tv.text = text
-        tv.visibility = if (show) View.VISIBLE else View.GONE
-        if (!show) return
-        // 窗口若被系统回收（长时间无交互、切后台）就重新挂回去，保证日志条常驻。
+        if (show && text.isNotEmpty()) {
+            tv.visibility = View.VISIBLE
+            scheduleStatusHide()
+        } else if (text.isEmpty()) {
+            tv.visibility = View.GONE
+        }
+        if (tv.visibility != View.VISIBLE) return
+        // 窗口若被系统回收（长时间无交互、切后台）就重新挂回去，保证展示期间不缺席。
         if (tv.parent == null) {
             runCatching { windowManager.addView(tv, statusParams) }
         }
@@ -938,6 +952,8 @@ class FloatingWindowService : Service() {
         private const val COLOR_GRAY = "#CC546E7A"
         /** 原点漂移看门狗的轮询间隔。 */
         private const val WATCHDOG_INTERVAL_MS = 800L
+        /** 日志条每次状态更新后的常驻时长，超时自动隐藏。 */
+        private const val STATUS_VISIBLE_MS = 2000L
 
         @Volatile
         var isRunning: Boolean = false

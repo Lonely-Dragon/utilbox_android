@@ -858,13 +858,13 @@ object GameboxTaskState {
     var statusText: String = "空闲"
         private set
 
-    /** 最近一条非「空闲」的状态：脚本停止后日志条继续常驻展示它，而不是直接消失。 */
+    /** 最近一条非「空闲」的状态：脚本停止的那一刻仍展示最后一条日志，而不是直接变回「空闲」。 */
     @Volatile
     private var lastActiveText: String = ""
 
     /**
      * 日志条要展示的文案。
-     * 运行中就是当前状态；停止（空闲）后回退到最后一条日志，保证日志条常驻不闪退。
+     * 运行中就是当前状态；停止（空闲）后回退到最后一条日志，由浮窗决定展示时长。
      */
     fun displayText(): String =
         if (statusText == "空闲") lastActiveText else statusText
