@@ -16,4 +16,6 @@ package com.paddle.ocr
 
 data class EngineConfig(
     val numThreads: Int = 4,
+    /** 注册 XNNPACK EP：ARM 上卷积网络通常快 2~3 倍，不支持的算子会自动回落到 CPU EP。 */
+    val useXnnpack: Boolean = false,
 )

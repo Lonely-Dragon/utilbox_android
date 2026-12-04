@@ -18,6 +18,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.util.Log
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.model.OCRError
 import java.nio.FloatBuffer
@@ -40,6 +41,14 @@ class ORTSessionManager(
         val opts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setIntraOpNumThreads(config.numThreads)
+            if (config.useXnnpack) {
+                try {
+                    addXnnpack(mapOf("intra_op_num_threads" to config.numThreads.toString()))
+                } catch (t: Throwable) {
+                    // XNNPACK 不可用时继续用 CPU EP，不能让整条 OCR 链路挂掉。
+                    Log.w(TAG, "xnnpack unavailable, keep CPU EP: ${t.message}")
+                }
+            }
         }
         try {
             val ortEnv = env ?: throw OCRError.ModelLoadFailed("OCR", Exception("Environment not initialized"))
@@ -157,5 +166,9 @@ class ORTSessionManager(
         val output = FloatArray(duplicate.remaining())
         duplicate.get(output)
         return output
+    }
+
+    private companion object {
+        const val TAG = "ORTSessionManager"
     }
 }

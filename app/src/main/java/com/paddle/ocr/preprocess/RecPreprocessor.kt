@@ -28,7 +28,8 @@ data class RecPreprocessResult(
 
 object RecPreprocessor {
     private const val FIXED_HEIGHT = 48
-    private const val MAX_IMG_W = 3200
+    /** rec 输入宽度上限：3200 会让一条满屏宽的长文本把同批其余 crop 一起 pad 到极宽。 */
+    private const val MAX_IMG_W = 960
 
     fun preprocessBatch(crops: List<Mat>): RecPreprocessResult {
         // Convert BGR to RGB and resize to fixed height while preserving aspect ratio

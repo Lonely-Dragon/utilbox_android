@@ -53,12 +53,16 @@ class OcrEngine(context: Context) {
                             detLimitSideLen = 960,
                             detLimitType = "max",
                             detMaxSideLimit = 1600,
+                            // 0.6 会放进大量单字噪声框（冈/区/X），每个都要多跑一次 rec。
+                            detBoxThresh = 0.65f,
                             // 默认 recBatchSize=1 时每个文字框单独跑一次 rec 推理，
                             // 战场画面 80~95 个文字块会让单帧涨到 5~11s。
                             // 模型 rec 输入 batch 维是动态的，这里按批推理降低 session.run 次数。
                             recBatchSize = 8,
                         ),
-                        engineConfig = EngineConfig(numThreads = 4),
+                        // XNNPACK EP 在 ORT 1.32 + 动态 shape 下首轮推理就 SIGSEGV
+                        // （libonnxruntime.so 内 SEGV_ACCERR），实测不可用，保持关闭。
+                        engineConfig = EngineConfig(numThreads = 6, useXnnpack = false),
                         detModelAssetPath = "models/det/inference.onnx",
                         recModelAssetPath = "models/rec/inference.onnx",
                         recConfigAssetPath = "models/rec/inference.yml",

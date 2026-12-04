@@ -94,8 +94,29 @@ class OCREngine(
             )
         }
 
-        // 2. Sort boxes
-        val sortedBoxes = BoxSorter.sortInReadingOrder(boxes)
+        // 2. Sort boxes, then drop boxes that cannot be button/list text:
+        //    过矮的单字噪声和超宽长条（聊天、跑马灯）每个都要跑一次 rec，代价很高。
+        val sortedBoxes = BoxSorter.sortInReadingOrder(boxes).filter { box ->
+            var left = Float.MAX_VALUE
+            var top = Float.MAX_VALUE
+            var right = -Float.MAX_VALUE
+            var bottom = -Float.MAX_VALUE
+            for (p in box.points) {
+                left = minOf(left, p.x)
+                top = minOf(top, p.y)
+                right = maxOf(right, p.x)
+                bottom = maxOf(bottom, p.y)
+            }
+            val w = right - left
+            val h = bottom - top
+            h >= MIN_BOX_HEIGHT_PX && w > 0f && w / h <= MAX_REC_ASPECT
+        }
+        if (sortedBoxes.size != boxes.size) {
+            android.util.Log.d(
+                "OCREngine",
+                "rec box filter: ${boxes.size} -> ${sortedBoxes.size}"
+            )
+        }
 
         // 3. Crop and recognize text regions
         var totalRecPreMs = 0L
@@ -177,6 +198,14 @@ class OCREngine(
             i = next
         }
 
+        if (recInputShapes.isNotEmpty()) {
+            android.util.Log.d(
+                "OCREngine",
+                "rec batches=${recInputShapes.size} shapes=" +
+                    recInputShapes.take(8).joinToString(",") { "${it[0]}x${it[3]}" }
+            )
+        }
+
         val totalElapsed = System.currentTimeMillis() - totalStart
         val pipelineOverhead = totalElapsed - detResult.timeMs - totalRecMs
 
@@ -206,6 +235,10 @@ class OCREngine(
 
     private companion object {
         /** 同一 rec batch 内允许的最大宽高比差异，超过就另起一批。 */
-        const val MAX_BATCH_ASPECT_RATIO = 2.0
+        const val MAX_BATCH_ASPECT_RATIO = 1.5
+        /** 原图坐标下低于该高度的框视为噪声（整屏 1440 高时正文字高约 20~60px）。 */
+        const val MIN_BOX_HEIGHT_PX = 10f
+        /** 宽高比上限：rec 输入高 48，比例 20 正好对应 960 宽，超过不再缩宽而是丢弃。 */
+        const val MAX_REC_ASPECT = 20f
     }
 }
