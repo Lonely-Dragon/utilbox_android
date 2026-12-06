@@ -1,18 +1,16 @@
 package com.sakura.ubox
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,7 +23,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.sakura.ubox.act.SwipeMode
 import com.sakura.ubox.ocr.OcrState
-import com.sakura.ubox.ocr.ScreenCaptureService
 import com.sakura.ubox.service.FloatingWindowService
 import com.sakura.ubox.util.AccessibilityPermission
 import com.sakura.ubox.ui.theme.UBoxTheme
@@ -38,34 +35,6 @@ class MainActivity : ComponentActivity() {
     private var targetPage = mutableStateOf(AppPage.Permission)
     private var showAccessibilityDialog = mutableStateOf(false)
     private var taskRequestedBeforePermission = mutableStateOf(false)
-    // 本次授权是否为「立刻截一帧」；App 启动时的常驻授权为 false。
-    private var captureNowRequested = false
-    // 本次进程内是否已发起过常驻授权，避免 onResume 重复弹窗。
-    private var residentCaptureRequested = false
-
-    private val capturePermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        Log.d("MainActivity", "capture result: code=${result.resultCode}, data=${result.data}")
-        if (result.resultCode == RESULT_OK && result.data != null) {
-            val intent = Intent(this, ScreenCaptureService::class.java).apply {
-                action = ScreenCaptureService.ACTION_START
-                putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, result.data)
-                putExtra(ScreenCaptureService.EXTRA_CAPTURE_NOW, captureNowRequested)
-                putExtra(ScreenCaptureService.EXTRA_SINGLE_SHOT, captureNowRequested)
-            }
-            startForegroundService(intent)
-            Toast.makeText(
-                this,
-                if (captureNowRequested) "OCR 截屏已启动" else "OCR 截屏权限已就绪，之后可直接识别",
-                Toast.LENGTH_SHORT
-            ).show()
-        } else {
-            Toast.makeText(this, "未授予截屏权限", Toast.LENGTH_SHORT).show()
-        }
-        captureNowRequested = false
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,6 +63,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestOverlay = ::requestOverlayPermission,
                     onRequestAccessibility = ::requestAccessibilityPermission,
+                    onOpenBackgroundSettings = ::openBackgroundSettings,
                     onToggleTask = ::onToggleTaskRequested
                 )
             }
@@ -123,8 +93,6 @@ class MainActivity : ComponentActivity() {
             UBoxTaskState.setRunning(true)
         }
         startFloatingServiceIfReady()
-        // App 打开后请求一次录屏授权并常驻，之后点 OCR 不再弹窗。
-        requestResidentCaptureIfNeeded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -139,16 +107,6 @@ class MainActivity : ComponentActivity() {
         floatingRunning.value = FloatingWindowService.isRunning
     }
 
-    /** App 打开时请求一次录屏授权并让服务常驻；本次进程内只弹一次，之后点 OCR 直接复用。 */
-    private fun requestResidentCaptureIfNeeded() {
-        if (residentCaptureRequested || ScreenCaptureService.isRunning) return
-        residentCaptureRequested = true
-        captureNowRequested = false
-        Log.d("MainActivity", "requestResidentCaptureIfNeeded: launching one-time authorization")
-        val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        capturePermissionLauncher.launch(pm.createScreenCaptureIntent())
-    }
-
     private fun requestOverlayPermission() {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -161,6 +119,54 @@ class MainActivity : ComponentActivity() {
     private fun requestAccessibilityPermission() {
         AccessibilityPermission.openSettings(this)
         Toast.makeText(this, "请找到「UBox 无障碍服务」并开启", Toast.LENGTH_LONG).show()
+    }
+
+    /**
+     * 权限"关掉就没了"的根因不在代码：MIUI 的上滑清理会强杀进程（等同 force-stop），
+     * 系统随即摘掉无障碍服务。这里把用户送到自启动 / 省电策略页，从源头上不让进程被清掉。
+     */
+    private fun openBackgroundSettings() {
+        val candidates = listOf(
+            ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity"
+            ),
+            ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+            ),
+            ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.powercenter.PowerSettings"
+            )
+        )
+        for (component in candidates) {
+            val intent = Intent().apply {
+                this.component = component
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                if (intent.resolveActivity(packageManager) == null) continue
+                startActivity(intent)
+                Toast.makeText(
+                    this,
+                    "请把 UBox 加入自启动白名单，并把省电策略设为「无限制」",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            } catch (_: Exception) {
+                // 该机型没有这个页面，试下一个
+            }
+        }
+        // 非 MIUI 或以上页面都不可用：退到系统电池优化列表
+        try {
+            startActivity(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "请到系统设置中允许 UBox 后台运行", Toast.LENGTH_LONG).show()
+        }
     }
 
     /** 悬浮窗/主界面点「启动」时统一走这里：缺少无障碍权限则弹窗引导。 */
@@ -228,6 +234,7 @@ private fun ControlPanel(
     onConfirmAccessibilityDialog: () -> Unit,
     onRequestOverlay: () -> Unit,
     onRequestAccessibility: () -> Unit,
+    onOpenBackgroundSettings: () -> Unit,
     onToggleTask: () -> Unit
 ) {
     var selectedPage by rememberSaveable { mutableStateOf(targetPage) }
@@ -274,6 +281,7 @@ private fun ControlPanel(
                 taskRunning = taskRunning,
                 onRequestOverlay = onRequestOverlay,
                 onRequestAccessibility = onRequestAccessibility,
+                onOpenBackgroundSettings = onOpenBackgroundSettings,
                 onToggleTask = onToggleTask
             )
 
@@ -319,6 +327,7 @@ private fun PermissionPage(
     taskRunning: Boolean,
     onRequestOverlay: () -> Unit,
     onRequestAccessibility: () -> Unit,
+    onOpenBackgroundSettings: () -> Unit,
     onToggleTask: () -> Unit
 ) {
     Column(
@@ -353,6 +362,23 @@ private fun PermissionPage(
             else
                 MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = "如果关掉 App 后权限就没了，是被系统清理杀掉了。" +
+                "请在「后台运行设置」里允许自启动，并把省电策略设为「无限制」。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        OutlinedButton(
+            onClick = onOpenBackgroundSettings,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("后台运行设置")
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
 
