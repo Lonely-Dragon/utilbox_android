@@ -2,7 +2,6 @@ package com.sakura.gamebox
 
 import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -11,7 +10,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -57,29 +55,6 @@ class MainActivity : ComponentActivity() {
     private var showAccessibilityDialog = mutableStateOf(false)
     /** 悬浮窗「切换」按钮请求刷新脚本列表的触发器。 */
     private var switchScriptRequest = mutableStateOf(0)
-    // 本次授权是否为「立刻截一帧」；App 启动时的常驻授权为 false。
-    private var captureNowRequested = false
-    // 本次进程内是否已发起过常驻授权，避免 onResume 重复弹窗。
-    private var residentCaptureRequested = false
-
-    private val capturePermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        Log.d("MainActivity", "capture result: code=${result.resultCode}, data=${result.data}")
-        if (result.resultCode == RESULT_OK && result.data != null) {
-            val intent = Intent(this, ScreenCaptureService::class.java).apply {
-                action = ScreenCaptureService.ACTION_START
-                putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, result.data)
-                putExtra(ScreenCaptureService.EXTRA_CAPTURE_NOW, captureNowRequested)
-            }
-            startForegroundService(intent)
-            Toast.makeText(this, "OCR 截屏权限已就绪，点击 OCR 即可识别", Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(this, "未授予截屏权限", Toast.LENGTH_SHORT).show()
-        }
-        captureNowRequested = false
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -117,6 +92,10 @@ class MainActivity : ComponentActivity() {
             showAccessibilityDialog.value = true
         }
         refreshState()
+        // 权限齐备时不必每次打开都停在权限页，直接进设置页；缺权限才留在权限页。
+        if (targetPage.value == AppPage.Permission && overlayGranted.value && accessibilityGranted.value) {
+            targetPage.value = AppPage.Settings
+        }
         startFloatingServiceIfReady()
         guideFirstLaunch()
     }
@@ -130,9 +109,6 @@ class MainActivity : ComponentActivity() {
             showAccessibilityDialog.value = true
         }
         startFloatingServiceIfReady()
-        // App 打开后请求一次录屏授权并常驻：令牌在进程存活期内复用，
-        // 之后点「开始」跑脚本不再弹窗；只有转屏/改分辨率时用 VirtualDisplay.resize() 就地适配。
-        requestResidentCaptureIfNeeded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -148,16 +124,6 @@ class MainActivity : ComponentActivity() {
         overlayGranted.value = Settings.canDrawOverlays(this)
         accessibilityGranted.value = AccessibilityPermission.isEnabled(this)
         floatingRunning.value = FloatingWindowService.isRunning
-    }
-
-    /** App 打开时请求一次录屏授权并让服务常驻；本次进程内只弹一次，之后点 OCR/开始直接复用。 */
-    private fun requestResidentCaptureIfNeeded() {
-        if (residentCaptureRequested || ScreenCaptureService.isRunning) return
-        residentCaptureRequested = true
-        captureNowRequested = false
-        Log.d("MainActivity", "requestResidentCaptureIfNeeded: launching one-time authorization")
-        val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        capturePermissionLauncher.launch(pm.createScreenCaptureIntent())
     }
 
     private fun requestOverlayPermission() {
