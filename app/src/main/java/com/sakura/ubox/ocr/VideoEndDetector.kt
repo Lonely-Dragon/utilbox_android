@@ -137,8 +137,8 @@ class VideoEndDetector {
         private const val MIN_ANCHOR_AGE_MS = 4_000L
         /** 两次「播完」判定最小间隔。 */
         private const val MIN_DETECT_INTERVAL_MS = 5_000L
-        /** 历史窗口；短视频 2 分钟足够覆盖一轮。 */
-        private const val HISTORY_WINDOW_MS = 120_000L
+        /** 历史窗口；短视频 64 秒足够覆盖一轮。 */
+        private const val HISTORY_WINDOW_MS = 64_000L
         /** 连续静止多久视为完播（毫秒）。 */
         private const val STATIC_TIMEOUT_MS = 3_000L
         /** 与上一帧几乎一致视为静止画面（不参与循环指纹比对）。 */

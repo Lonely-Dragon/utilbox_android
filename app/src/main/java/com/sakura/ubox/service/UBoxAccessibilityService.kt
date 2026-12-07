@@ -76,6 +76,16 @@ class UBoxAccessibilityService : AccessibilityService() {
             return service.reader?.performSwipeUp() ?: false
         }
 
+        fun requestSwipeUpBottomUp(): Boolean {
+            val service = instance ?: return false
+            return service.reader?.performSwipeUpBottomUp() ?: false
+        }
+
+        fun requestSwipeRight(): Boolean {
+            val service = instance ?: return false
+            return service.reader?.performSwipeRight() ?: false
+        }
+
         /** OCR 规则触发的点击：在主线程派发手势。 */
         fun requestClick(x: Float, y: Float): Boolean {
             val service = instance ?: return false

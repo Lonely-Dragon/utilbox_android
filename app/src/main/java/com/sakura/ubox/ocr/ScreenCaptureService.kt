@@ -45,10 +45,44 @@ class ScreenCaptureService : Service() {
     /** 上次为直播间口令/短剧跑 OCR 的时间；与逐帧 aHash 检测解耦后独立降频，避免每帧 1.5 秒全屏 OCR 拖垮取帧节奏。 */
     private var lastLiveRoomOcrMs = 0L
 
-    /** 识别到特定文字（直播间口令/短剧）后立即上滑，共用冷却防止同一画面反复触发。 */
-    private fun swipeUpImmediately(reason: String) {
+    /** 识别到「进直播间」弹窗后上滑跳过（BOTTOM_UP 模式），延迟 12 秒后执行。 */
+    private fun swipeUpForLiveRoom() {
         if (System.currentTimeMillis() < instantSwipeCooldownMs) return
         instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
+        mainHandler.postDelayed({
+            if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
+                UBoxTaskStateBridge.setStatus("识别到「进入直播间」，已上滑")
+                scheduleReplayTimeout()
+            } else {
+                UBoxTaskStateBridge.setStatus("识别到「进入直播间」，但无障碍服务未就绪")
+            }
+        }, OCR_PROMPT_SWIPE_DELAY_MS)
+    }
+
+    /** 识别到「短剧」后立即上滑（BOTTOM_UP 模式）。 */
+    private fun swipeUpForShortDrama() {
+        if (System.currentTimeMillis() < instantSwipeCooldownMs) return
+        instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
+        if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
+            UBoxTaskStateBridge.setStatus("识别到「短剧」，已上滑")
+            scheduleReplayTimeout()
+        } else {
+            UBoxTaskStateBridge.setStatus("识别到「短剧」，但无障碍服务未就绪")
+        }
+    }
+
+    /** 识别到特定文字（直播间口令/短剧）后上滑，共用冷却防止同一画面反复触发。 */
+    private fun swipeUpImmediately(reason: String, delayMs: Long = 0) {
+        if (System.currentTimeMillis() < instantSwipeCooldownMs) return
+        instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
+        if (delayMs > 0) {
+            mainHandler.postDelayed({ swipeUpNow(reason) }, delayMs)
+        } else {
+            swipeUpNow(reason)
+        }
+    }
+
+    private fun swipeUpNow(reason: String) {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("$reason，已上滑")
             // 上滑跳过也是一次切视频，当前视频的 36 秒完播兜底重新计时。
@@ -57,10 +91,6 @@ class ScreenCaptureService : Service() {
             UBoxTaskStateBridge.setStatus("$reason，但无障碍服务未就绪")
         }
     }
-
-    private fun swipeUpForLiveRoom() = swipeUpImmediately("识别到「进入直播间」")
-
-    private fun swipeUpForShortDrama() = swipeUpImmediately("识别到「短剧」")
     private val replaySwipeRunnable = Runnable {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("视频播完 2 秒后已上滑，切换到下一条")
@@ -455,6 +485,8 @@ class ScreenCaptureService : Service() {
         private const val KUAISHOU_REPLAY_INTERVAL_MS = 1_000L
         /** 判定重播后延迟多久上滑。 */
         private const val REPLAY_SWIPE_DELAY_MS = 2_000L
+        /** 识别到口令/短剧弹窗后的上滑延迟（12 秒），给用户留时间点击「跳过」或「看完」。 */
+        private const val OCR_PROMPT_SWIPE_DELAY_MS = 12_000L
         /** 观看满 36 秒仍未触发完播则按完播处理。 */
         private const val REPLAY_TIMEOUT_MS = 36_000L
         /** 取帧被暂停时的复查间隔（越短越能快速恢复，但不能太密）。 */
@@ -462,7 +494,7 @@ class ScreenCaptureService : Service() {
         /** 直播间口令弹窗检测：OCR 前把画面缩到该比例，降低定时识别开销。 */
         private const val LIVE_ROOM_OCR_SCALE = 0.4f
         /** 直播间口令 OCR 的最小间隔：与逐帧 aHash 解耦后独立降频，尽量少占 CPU。 */
-        private const val LIVE_ROOM_OCR_INTERVAL_MS = 5_000L
+        private const val LIVE_ROOM_OCR_INTERVAL_MS = 3_000L
         /** 命中直播间弹窗后再次允许上滑的最小间隔。 */
         private const val LIVE_ROOM_SWIPE_COOLDOWN_MS = 5_000L
         const val ACTION_START = "com.sakura.ubox.ocr.START"

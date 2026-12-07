@@ -129,6 +129,7 @@ class FloatingWindowService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(captureResumeRunnable)
+        mainHandler.removeCallbacks(hideLogPanelRunnable)
         OcrState.setCaptureSuspended(false)
         UBoxTaskState.removeListener(taskListener)
         UBoxTaskState.removeStatusListener(statusListener)
@@ -356,12 +357,19 @@ class FloatingWindowService : Service() {
         runCatching { windowManager.addView(tv, params) }
     }
 
-    /** 切换日志面板显隐。 */
+    /** 点击「日志」：显示 1 秒后自动隐藏。 */
     private fun toggleLogPanel() {
         val tv = logPanelView ?: return
-        logPanelShown = !logPanelShown
-        if (logPanelShown) refreshLogPanelText()
-        tv.visibility = if (logPanelShown) View.VISIBLE else View.GONE
+        mainHandler.removeCallbacks(hideLogPanelRunnable)
+        logPanelShown = true
+        refreshLogPanelText()
+        tv.visibility = View.VISIBLE
+        mainHandler.postDelayed(hideLogPanelRunnable, LOG_PANEL_SHOW_MS)
+    }
+
+    private val hideLogPanelRunnable = Runnable {
+        logPanelView?.visibility = View.GONE
+        logPanelShown = false
     }
 
     /** 日志面板内容更新（仅显示最近若干行）。 */
@@ -824,6 +832,8 @@ class FloatingWindowService : Service() {
         private const val MENU_ANIM_DURATION_MS = 180L
         /** 拖动松手后多久恢复截屏取帧。 */
         private const val DRAG_CAPTURE_RESUME_DELAY_MS = 300L
+        /** 日志面板点击后显示时长。 */
+        private const val LOG_PANEL_SHOW_MS = 1_000L
         private const val COLOR_RED = "#CCE53935"
         private const val COLOR_BLUE = "#CC1E88E5"
         private const val COLOR_GREEN = "#CC43A047"

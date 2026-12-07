@@ -65,7 +65,34 @@ class read_vedio(
     }
 
     fun performSwipeUp(): Boolean {
-        return scrollForward()
+        return scrollForward(SwipeMode.CENTER_UP)
+    }
+
+    fun performSwipeUpBottomUp(): Boolean {
+        return scrollForward(SwipeMode.BOTTOM_UP)
+    }
+
+    fun performSwipeRight(): Boolean {
+        val metrics = service.resources.displayMetrics
+        val startX = metrics.widthPixels * 0.85f
+        val startY = metrics.heightPixels / 2f
+        val endX = metrics.widthPixels * 0.15f
+        val endY = metrics.heightPixels / 2f
+
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MILLIS))
+            .build()
+
+        val dispatched = service.dispatchGesture(gesture, null, mainHandler)
+        if (dispatched) {
+            touchFeedback.showGesture(startX, startY, endX, endY)
+        }
+        return dispatched
     }
 
     private fun runAutoSwipeLoop(intervalMs: Long, totalCount: Int) {
@@ -119,7 +146,7 @@ class read_vedio(
         val dispatchLatch = CountDownLatch(1)
         val gestureLatch = CountDownLatch(1)
         mainHandler.post {
-            dispatched = scrollForward { gestureLatch.countDown() }
+            dispatched = scrollForward(SwipeMode.CENTER_UP) { gestureLatch.countDown() }
             dispatchLatch.countDown()
             if (!dispatched) {
                 gestureLatch.countDown()
@@ -141,8 +168,7 @@ class read_vedio(
     }
 
     @Suppress("DEPRECATION")
-    private fun scrollForward(onGestureFinished: (() -> Unit)? = null): Boolean {
-        val mode = swipeModeProvider()
+    private fun scrollForward(mode: SwipeMode, onGestureFinished: (() -> Unit)? = null): Boolean {
         Log.d(TAG, "before accessibility gesture: mode=${mode.label}")
         UBoxTaskState.setStatus("滑动方向：${mode.label}")
 
