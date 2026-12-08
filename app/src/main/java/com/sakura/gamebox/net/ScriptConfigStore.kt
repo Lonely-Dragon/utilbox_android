@@ -16,6 +16,7 @@ object ScriptConfigStore {
     private const val KEY_SELECTED_ID = "selected_script_id"
     private const val KEY_SCRIPT_APPLIED = "script_applied"
     private const val KEY_APPLIED_NAME = "applied_script_name"
+    private const val KEY_APPLIED_OCR_REGION = "applied_ocr_region"
     private const val KEY_POLL_INTERVAL = "script_poll_interval_ms"
     private const val KEY_LOOP_DELAY = "script_loop_delay_ms"
 
@@ -84,6 +85,13 @@ object ScriptConfigStore {
         get() = prefs?.getString(KEY_APPLIED_NAME, "").orEmpty()
         set(value) {
             prefs?.edit()?.putString(KEY_APPLIED_NAME, value)?.apply()
+        }
+
+    /** 已确定脚本的 OCR 识别范围（归一化矩形，来自配置 ocr_region）；null = 整屏识别。 */
+    var appliedOcrRegion: OcrRegion?
+        get() = OcrRegion.deserialize(prefs?.getString(KEY_APPLIED_OCR_REGION, null))
+        set(value) {
+            prefs?.edit()?.putString(KEY_APPLIED_OCR_REGION, value?.serialize())?.apply()
         }
 
     /** 脚本轮询间隔（毫秒），来自配置的 poll_interval。 */

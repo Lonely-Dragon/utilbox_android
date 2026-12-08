@@ -103,6 +103,7 @@ class ScriptSwitchActivity : ComponentActivity() {
                 OcrState.setRules(emptyList())
                 ScriptConfigStore.scriptApplied = false
                 ScriptConfigStore.appliedScriptName = ""
+                ScriptConfigStore.appliedOcrRegion = null
 
                 val config = ScriptConfigApi.getConfig(script.id, code)
                 // 拉脚本配置的同时把脚本涉及的图标一起拉下来（下载 + 加载成模板），
@@ -113,6 +114,7 @@ class ScriptSwitchActivity : ComponentActivity() {
                 OcrState.setRules(rules)
                 ScriptConfigStore.scriptApplied = true
                 ScriptConfigStore.appliedScriptName = config.name
+                ScriptConfigStore.appliedOcrRegion = config.ocrRegion
                 ScriptConfigStore.selectedScriptId = script.id
                 ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
                 ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()

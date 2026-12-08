@@ -366,6 +366,7 @@ private fun SettingsPage(
         OcrState.setRules(emptyList())
         ScriptConfigStore.scriptApplied = false
         ScriptConfigStore.appliedScriptName = ""
+        ScriptConfigStore.appliedOcrRegion = null
         appliedName = ""
         fetchResult = "正在获取「${script.name}」..."
         scope.launch {
@@ -382,6 +383,7 @@ private fun SettingsPage(
                     OcrState.setRules(rules)
                     ScriptConfigStore.scriptApplied = true
                     ScriptConfigStore.appliedScriptName = config.name
+                    ScriptConfigStore.appliedOcrRegion = config.ocrRegion
                     ScriptConfigStore.pollIntervalMs = config.pollInterval.toLong() * 1000L
                     ScriptConfigStore.loopDelayMs = config.loopDelay.toLong()
                     appliedName = config.name

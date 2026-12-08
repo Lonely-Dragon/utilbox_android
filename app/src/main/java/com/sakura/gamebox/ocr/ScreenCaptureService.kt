@@ -25,6 +25,7 @@ import com.sakura.gamebox.team.TeamSettingsStore
 import com.sakura.gamebox.net.ScriptConfigStore
 import com.sakura.gamebox.service.GameboxAccessibilityService
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * OCR 截屏识别前台服务：
@@ -400,9 +401,34 @@ class ScreenCaptureService : android.app.Service() {
                 Log.w(TAG, "script frame: decode bitmap failed")
                 return
             }
+            var ocrBitmap = bitmap
             try {
+                // ocr_region：后端下发归一化 0~1 矩形，按实际帧宽高换算成像素后裁剪，
+                // OCR 只识别配置区域（减少干扰与耗时）；识别结果坐标加回裁剪原点，
+                // 点击派发即还原为全屏坐标。区域无效时回退整屏；图标规则仍用整帧。
+                val region = ScriptConfigStore.appliedOcrRegion
+                var cropLeft = 0
+                var cropTop = 0
+                if (region != null && !region.isFull()) {
+                    val l = (region.left.coerceIn(0f, 1f) * bitmap.width).roundToInt()
+                    val t = (region.top.coerceIn(0f, 1f) * bitmap.height).roundToInt()
+                    val r = (region.right.coerceIn(0f, 1f) * bitmap.width).roundToInt()
+                    val b = (region.bottom.coerceIn(0f, 1f) * bitmap.height).roundToInt()
+                    if (r - l >= 1 && b - t >= 1) {
+                        ocrBitmap = android.graphics.Bitmap.createBitmap(bitmap, l, t, r - l, b - t)
+                        cropLeft = l
+                        cropTop = t
+                    }
+                }
                 val ocrStart = SystemClock.uptimeMillis()
-                val results = engine.recognize(bitmap)
+                val results = engine.recognize(ocrBitmap).map { hit ->
+                    if (ocrBitmap === bitmap) hit else hit.copy(
+                        left = hit.left + cropLeft,
+                        top = hit.top + cropTop,
+                        right = hit.right + cropLeft,
+                        bottom = hit.bottom + cropTop
+                    )
+                }
                 val ocrMs = SystemClock.uptimeMillis() - ocrStart
                 val iconStart = SystemClock.uptimeMillis()
                 val textMatches = OcrRuleEngine(rules).matchAll(results)
@@ -441,6 +467,7 @@ class ScreenCaptureService : android.app.Service() {
                     RemoteLog.logScriptRound(scriptRound, "", ocrMs, iconMs, results.size)
                 }
             } finally {
+                if (ocrBitmap !== bitmap) ocrBitmap.recycle()
                 bitmap.recycle()
             }
         } catch (e: Exception) {

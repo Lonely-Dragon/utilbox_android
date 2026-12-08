@@ -86,6 +86,23 @@ object ScriptConfigApi {
         updatedAt = optStringOrNull("updated_at")
     )
 
+    /**
+     * 解析 ocr_region：后端把写入侧的三种格式（left/top/right/bottom、x/y/w/h、[l,t,r,b]）
+     * 统一归一成四个 0~1 浮点；缺省、空对象 {} 或字段缺失/非数值一律按 null（整屏识别）处理，
+     * 不让坏配置影响识别。
+     */
+    private fun JSONObject.parseOcrRegion(): OcrRegion? {
+        val o = optJSONObject("ocr_region") ?: return null
+        if (!o.has("left") || !o.has("top") || !o.has("right") || !o.has("bottom")) return null
+        val region = OcrRegion(
+            left = o.optDouble("left", Double.NaN).toFloat(),
+            top = o.optDouble("top", Double.NaN).toFloat(),
+            right = o.optDouble("right", Double.NaN).toFloat(),
+            bottom = o.optDouble("bottom", Double.NaN).toFloat()
+        )
+        return if (listOf(region.left, region.top, region.right, region.bottom).all { it.isFinite() }) region else null
+    }
+
     private fun JSONObject.toScriptConfig(): ScriptConfig {
         val rulesArray = optJSONArray("rules")
         val rules = if (rulesArray == null) emptyList() else
@@ -117,6 +134,7 @@ object ScriptConfigApi {
             loopDelay = optInt("loop_delay", 800),
             announcement = optString("announcement"),
             extra = optJSONObject("extra")?.toString().orEmpty(),
+            ocrRegion = parseOcrRegion(),
             imageNames = imageNames,
             icons = icons,
             rules = rules,
@@ -158,6 +176,8 @@ data class ScriptConfig(
     val loopDelay: Int = 800,
     val announcement: String = "",
     val extra: String = "",
+    /** OCR 识别范围（归一化 0~1 矩形，来自 ocr_region）；null = 整屏识别。 */
+    val ocrRegion: OcrRegion? = null,
     /** 识别图像名称列表（与图标库 name 对应），空表示脚本不涉及图标。 */
     val imageNames: List<String> = emptyList(),
     /** 后端解析后的图标对象（id/name/hash/file/width/height 等）；缺省时按 imageNames 推断。 */
@@ -166,3 +186,30 @@ data class ScriptConfig(
     val version: Int = 0,
     val updatedAt: String? = null
 )
+
+/**
+ * OCR 识别范围（归一化 0~1 矩形，来自脚本配置 ocr_region 字段）；null = 整屏识别。
+ * 裁剪时按实际帧宽高换算成像素，识别结果的坐标要加回裁剪原点（换算在 ScreenCaptureService）。
+ */
+data class OcrRegion(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    /** 是否等同整屏（无需裁剪）。 */
+    fun isFull(): Boolean = left <= 0f && top <= 0f && right >= 1f && bottom >= 1f
+
+    /** 序列化成 "left,top,right,bottom"，供本地持久化。 */
+    fun serialize(): String = "$left,$top,$right,$bottom"
+
+    companion object {
+        /** 反序列化；字符串缺失或格式不对返回 null（回退整屏）。 */
+        fun deserialize(raw: String?): OcrRegion? {
+            val parts = raw?.split(",") ?: return null
+            if (parts.size != 4) return null
+            val nums = parts.map { it.trim().toFloatOrNull() ?: return null }
+            return OcrRegion(nums[0], nums[1], nums[2], nums[3])
+        }
+    }
+}

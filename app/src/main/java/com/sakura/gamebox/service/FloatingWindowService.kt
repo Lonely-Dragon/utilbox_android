@@ -663,9 +663,9 @@ class FloatingWindowService : Service() {
                 }
             }
 
-            // 中心气泡：固定显示为蓝色 Gamebox（自动滑动任务已移除）。
+            // 中心气泡：平时为蓝色 Gamebox；脚本运行中变红，运行状态一眼可见。
             val centerText = "Gamebox"
-            val centerColor = COLOR_BLUE
+            val centerColor = if (ScreenCaptureService.isScriptRunning) COLOR_RED else COLOR_BLUE
             centerPaint.color = Color.parseColor(centerColor)
             canvas.drawCircle(cx, cy, centerRadius, centerPaint)
             val centerFontSize = if (centerText.length > 4) sp(10).toFloat() else sp(13).toFloat()
@@ -682,10 +682,9 @@ class FloatingWindowService : Service() {
             animateExpansion(if (value) 1f else 0f)
         }
 
-        /** 脚本运行态变化时只刷新按钮文案/颜色，不重播展开动画。 */
+        /** 脚本运行态变化时刷新按钮文案/颜色与中心气泡颜色，不重播展开动画。 */
         fun refreshItems() {
-            if (!isExpanded) return
-            items = buildItems()
+            if (isExpanded) items = buildItems()
             invalidate()
         }
 
@@ -830,9 +829,13 @@ class FloatingWindowService : Service() {
             return
         }
         if (!GameboxAccessibilityService.isRunning || !AccessibilityPermission.isEnabled(this)) {
-            Toast.makeText(this, "请先开启无障碍权限", Toast.LENGTH_SHORT).show()
-            openSettings()
-            return
+            // 先尝试静默恢复（设备已 adb 授过 WRITE_SECURE_SETTINGS 时有效），失败再走 UI 引导
+            if (!AccessibilityPermission.ensureEnabled(this)) {
+                Toast.makeText(this, "请先开启无障碍权限", Toast.LENGTH_SHORT).show()
+                openSettings()
+                return
+            }
+            Toast.makeText(this, "无障碍权限已自动恢复", Toast.LENGTH_SHORT).show()
         }
         if (ScreenCaptureService.isRunning && ScreenCaptureService.captureReady) {
             ScreenCaptureService.startScript(this)

@@ -70,6 +70,11 @@ object AccessibilityPermission {
         }
     }
 
+    /** 未开启时尝试借助 adb 授予的 WRITE_SECURE_SETTINGS 静默恢复；返回最终是否开启。 */
+    fun ensureEnabled(context: Context): Boolean {
+        return isEnabled(context) || trySilentRestore(context)
+    }
+
     /** 借助 adb 授予的 WRITE_SECURE_SETTINGS 直接写回无障碍开关；未授权时会抛异常。 */
     private fun trySilentRestore(context: Context): Boolean {
         return try {
