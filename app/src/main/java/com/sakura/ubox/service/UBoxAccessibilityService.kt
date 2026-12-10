@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.sakura.ubox.UBoxTaskState
 import com.sakura.ubox.act.read_vedio
+import com.sakura.ubox.util.StateLog
 
 class UBoxAccessibilityService : AccessibilityService() {
 
@@ -33,6 +34,7 @@ class UBoxAccessibilityService : AccessibilityService() {
             reader?.start()
         }
         Log.d(TAG, "accessibility service connected")
+        StateLog.log(this, "无障碍服务已连接（自动滑动可用）")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -49,6 +51,7 @@ class UBoxAccessibilityService : AccessibilityService() {
         reader = null
         instance = null
         isRunning = false
+        StateLog.log(this, "无障碍服务已解绑（onUnbind，系统摘除了服务）")
         return super.onUnbind(intent)
     }
 
@@ -58,6 +61,7 @@ class UBoxAccessibilityService : AccessibilityService() {
         reader = null
         instance = null
         isRunning = false
+        StateLog.log(this, "无障碍服务已销毁（onDestroy；进程被强杀时可能执行不到）")
         super.onDestroy()
     }
 

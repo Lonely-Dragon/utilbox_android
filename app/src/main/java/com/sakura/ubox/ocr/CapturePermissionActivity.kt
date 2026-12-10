@@ -7,6 +7,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
+import com.sakura.ubox.util.StateLog
 
 /**
  * 透明的 MediaProjection 授权中转 Activity。
@@ -34,6 +35,7 @@ class CapturePermissionActivity : Activity() {
         if (requestCode == REQUEST_CAPTURE) {
             if (resultCode == RESULT_OK && data != null) {
                 Log.d(TAG, "permission granted, starting ScreenCaptureService")
+                StateLog.log(this, "截屏授权成功（MediaProjection 已授予）")
                 val intent = Intent(this, ScreenCaptureService::class.java).apply {
                     action = ScreenCaptureService.ACTION_START
                     putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
@@ -53,6 +55,7 @@ class CapturePermissionActivity : Activity() {
                 OcrState.requestPeriodicAfterAuth = false
                 OcrState.setPeriodicEnabled(false)
                 Log.w(TAG, "permission denied or data null")
+                StateLog.log(this, "截屏授权被拒绝")
                 Toast.makeText(this, "未授予截屏权限", Toast.LENGTH_SHORT).show()
             }
         }

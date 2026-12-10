@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.sakura.ubox.UBoxTaskState
+import com.sakura.ubox.util.StateLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -108,6 +109,10 @@ class read_vedio(
             }
 
             executedCount += 1
+            StateLog.log(
+                service,
+                "自动滑动 #${executedCount}/$totalCount 已派发，约 ${intervalMs / 1000}s 后滑下一条"
+            )
             if (executedCount >= totalCount) {
                 Log.d(TAG, "poll count reached: executed=$executedCount")
                 UBoxTaskState.setStatus("已完成 $executedCount/$totalCount 次，返回桌面")

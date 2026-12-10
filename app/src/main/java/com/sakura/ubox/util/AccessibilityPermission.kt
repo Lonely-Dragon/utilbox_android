@@ -17,12 +17,18 @@ object AccessibilityPermission {
     private const val KEY_ONCE_ENABLED = "once_enabled"
 
     fun isEnabled(context: Context): Boolean {
-        val expected = ComponentName(context, UBoxAccessibilityService::class.java).flattenToString()
+        val component = ComponentName(context, UBoxAccessibilityService::class.java)
+        val expectedLong = component.flattenToString()
+        // MIUI/HyperOS 的系统设置界面写入的是短格式（flattenToShortString），只比长格式会误判为未授权。
+        val expectedShort = component.flattenToShortString()
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).orEmpty()
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        return enabled.split(':').any { entry ->
+            val value = entry.trim()
+            value.equals(expectedLong, ignoreCase = true) || value.equals(expectedShort, ignoreCase = true)
+        }
     }
 
     /**
@@ -58,12 +64,16 @@ object AccessibilityPermission {
         return try {
             val component = ComponentName(context, UBoxAccessibilityService::class.java)
             val expected = component.flattenToString()
+            val expectedShort = component.flattenToShortString()
             val current = Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
             ).orEmpty()
             val components = current.split(':').filter { it.isNotBlank() }.toMutableList()
-            if (components.none { it.equals(expected, ignoreCase = true) }) {
+            val alreadyListed = components.any {
+                it.equals(expected, ignoreCase = true) || it.equals(expectedShort, ignoreCase = true)
+            }
+            if (!alreadyListed) {
                 components.add(expected)
             }
             Settings.Secure.putString(

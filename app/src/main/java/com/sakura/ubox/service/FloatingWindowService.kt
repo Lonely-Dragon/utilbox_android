@@ -35,6 +35,7 @@ import com.sakura.ubox.ocr.CapturePermissionActivity
 import com.sakura.ubox.ocr.OcrState
 import com.sakura.ubox.ocr.ScreenCaptureService
 import com.sakura.ubox.util.AccessibilityPermission
+import com.sakura.ubox.util.StateLog
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -124,6 +125,7 @@ class FloatingWindowService : Service() {
         startAsForeground()
         if (floatingView == null) addFloatingView()
         isRunning = true
+        StateLog.log(this, "悬浮窗服务启动（startId=$startId；START_STICKY 重建也会走这里）")
         return START_STICKY
     }
 
@@ -138,6 +140,7 @@ class FloatingWindowService : Service() {
         OcrState.setRecognizing(false)
         removeFloatingView()
         isRunning = false
+        StateLog.log(this, "悬浮窗服务销毁")
         super.onDestroy()
     }
 

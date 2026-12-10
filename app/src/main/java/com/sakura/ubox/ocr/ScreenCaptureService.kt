@@ -20,6 +20,7 @@ import android.view.WindowManager
 import com.sakura.ubox.MainActivity
 import com.sakura.ubox.R
 import com.sakura.ubox.service.UBoxAccessibilityService
+import com.sakura.ubox.util.StateLog
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -52,6 +53,7 @@ class ScreenCaptureService : Service() {
         mainHandler.postDelayed({
             if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
                 UBoxTaskStateBridge.setStatus("识别到「进入直播间」，已上滑")
+                StateLog.log(this, "识别到「进入直播间」，已上滑")
                 scheduleReplayTimeout()
             } else {
                 UBoxTaskStateBridge.setStatus("识别到「进入直播间」，但无障碍服务未就绪")
@@ -65,6 +67,7 @@ class ScreenCaptureService : Service() {
         instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
         if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
             UBoxTaskStateBridge.setStatus("识别到「短剧」，已上滑")
+            StateLog.log(this, "识别到「短剧」，已上滑")
             scheduleReplayTimeout()
         } else {
             UBoxTaskStateBridge.setStatus("识别到「短剧」，但无障碍服务未就绪")
@@ -85,6 +88,7 @@ class ScreenCaptureService : Service() {
     private fun swipeUpNow(reason: String) {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("$reason，已上滑")
+            StateLog.log(this, "$reason，已上滑")
             // 上滑跳过也是一次切视频，当前视频的 36 秒完播兜底重新计时。
             scheduleReplayTimeout()
         } else {
@@ -94,6 +98,7 @@ class ScreenCaptureService : Service() {
     private val replaySwipeRunnable = Runnable {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("视频播完 2 秒后已上滑，切换到下一条")
+            StateLog.log(this, "视频播完 2 秒后已上滑，切换到下一条")
         } else {
             UBoxTaskStateBridge.setStatus("视频播完，但无障碍服务未就绪，无法上滑")
         }
@@ -219,6 +224,7 @@ class ScreenCaptureService : Service() {
                 OcrState.periodicIntervalMs
             }
             UBoxTaskStateBridge.setStatus("定时识别[$mode]已开启，每 ${interval / 1000} 秒一次")
+            StateLog.log(this, "定时识别[$mode]已开启，每 ${interval / 1000} 秒一次")
             periodicRunnable.run()
             if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) scheduleReplayTimeout()
         } else if (!enabled) {
@@ -226,6 +232,7 @@ class ScreenCaptureService : Service() {
             capture?.cancelPendingRequest()
             OcrState.setRecognizing(false)
             UBoxTaskStateBridge.setStatus("定时识别已关闭")
+            StateLog.log(this, "定时识别已关闭")
         }
     }
 
@@ -251,12 +258,14 @@ class ScreenCaptureService : Service() {
             it.prepare(projection, screenWidth, screenHeight, densityDpi) {
                 // 投影被系统/用户停止：整个服务失效，清理并退出，下次需重新授权。
                 Log.w(TAG, "projection lost, stopping service")
+                StateLog.log(this, "截屏投影丢失（系统/用户停止投放），服务即将停止")
                 stopSelf()
             }
         }
         OcrState.setCapturing(true)
         isRunning = true
         Log.d(TAG, "projection prepared (resident): ${screenWidth}x${screenHeight}, rotation=$rotation")
+        StateLog.log(this, "截屏投影就绪（常驻）${screenWidth}x${screenHeight}")
     }
 
     /** 复用已持有的投影截一帧 → 识别；手动点按才弹结果框，定时轮询只更新状态条。 */
@@ -370,6 +379,7 @@ class ScreenCaptureService : Service() {
         OcrState.setVideoFinished(true)
         mainHandler.removeCallbacks(replayTimeoutRunnable)
         UBoxTaskStateBridge.setStatus("$reason，2 秒后上滑")
+        StateLog.log(this, "完播处理：$reason")
         if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) {
             mainHandler.removeCallbacks(periodicRunnable)
             mainHandler.removeCallbacks(replaySwipeRunnable)
@@ -441,6 +451,7 @@ class ScreenCaptureService : Service() {
         ocrEngine = null
         OcrState.setCapturing(false)
         isRunning = false
+        StateLog.log(this, "截屏服务销毁（投影释放）")
         super.onDestroy()
     }
 

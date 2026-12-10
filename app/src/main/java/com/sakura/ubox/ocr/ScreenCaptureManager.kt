@@ -10,7 +10,7 @@ import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
-import java.util.concurrent.atomic.AtomicBoolean
+import com.sakura.ubox.util.StateLog
 
 /**
  * MediaProjection 截屏管理器（常驻 VirtualDisplay 版）。
@@ -21,8 +21,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 因此这里在 [prepare] 时一次性创建 VirtualDisplay + ImageReader 并全程保活，
  * 点 OCR 时只是从常驻的 ImageReader 里取一帧，不再重建。
  *
- * 取帧策略：优先直接取队列里最新的一帧（屏幕静止时无需等待新帧）；队列为空才等 onImageAvailable，
- * 并带超时兜底，避免画面静止不再产帧时 capturing 永久卡在 true 导致点击 OCR 卡死。
+ * 取帧策略（常驻消费、保留最新帧）：ImageReader 回调**始终**排空队列、只把最新一帧留在
+ * latestFrame，与「有没有取帧请求」完全解耦；请求到来时直接取走持有的最新帧立即交付，
+ * 没有持有帧才登记等待请求并启动超时兜底。这样消除了旧版「请求等帧 → 队列为空 → 下个
+ * 请求强制复位上一个」的取帧风暴（画面静止时曾每秒刷一条 `previous capture stuck`）。
+ *
+ * 帧饥饿诊断：生产者停止产帧（采集被系统掐断 / 画面完全静止）时，请求拿不到新帧，会打出
+ * 节流 Log.w，并在每轮饥饿首次出现时写一条 StateLog，便于区分「采集已死」与「画面静止」。
  */
 class ScreenCaptureManager(
     private val context: Context
@@ -33,26 +38,48 @@ class ScreenCaptureManager(
     private var imageReader: ImageReader? = null
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
-    private val capturing = AtomicBoolean(false)
 
-    /** 当前等待中的取帧请求；为空表示空闲（不消费帧）。 */
+    /**
+     * 最近一帧已产出但尚未被请求取走；null 表示当前无帧可取。
+     * 仅在 workerHandler 线程访问（监听器与 captureOneFrame 的 post 块都跑在该线程），
+     * @Volatile 只为 clearProjection 跨线程时可见。帧被交付时所有权移交给业务方
+     * （handleFrame 负责 close），管理器侧不再重复 close。
+     */
     @Volatile
-    private var pendingFrame: ((image: Image) -> Unit)? = null
+    private var latestFrame: Image? = null
 
+    /** 正在等待下一帧的取帧请求（latestFrame 为空时登记）；null 表示无等待请求。 */
     @Volatile
-    private var pendingDelivered: (() -> Unit)? = null
+    private var pendingRequest: PendingRequest? = null
 
     /** 投影被系统/用户停止时的回调（例如用户点了「停止投放」）。 */
     @Volatile
     private var onProjectionStopped: (() -> Unit)? = null
 
-    /** 取帧超时兜底：静止画面下 ImageReader 可能不再产出新帧，必须强制复位 capturing 并回调交付。 */
-    private val deliveryTimeout = Runnable {
-        if (!capturing.get()) return@Runnable
-        Log.w(TAG, "captureOneFrame: delivery timeout, force reset")
-        pendingFrame = null
-        completeCapture()
+    /** 最近一次产帧的时间戳，用于帧饥饿诊断。仅在 workerHandler 线程访问。 */
+    private var lastFrameAtMs = 0L
+
+    /** 累计消费的帧数，用于帧饥饿诊断。仅在 workerHandler 线程访问。 */
+    private var frameCount = 0L
+
+    /** 上一次帧饥饿 Log.w 的时间戳（节流用）。仅在 workerHandler 线程访问。 */
+    private var lastStarvationLogMs = 0L
+
+    /** 本轮帧饥饿是否已写过 StateLog（每轮只写一次；有新帧后复位）。 */
+    private var starvationReported = false
+
+    /** 取帧请求等不到帧的兜底：放弃并回调交付完成，同时上报帧饥饿。 */
+    private val captureWaitTimeout = Runnable {
+        val req = pendingRequest ?: return@Runnable
+        pendingRequest = null
+        reportFrameStarvation("帧请求等待 ${FRAME_TIMEOUT_MS}ms 仍无新帧")
+        runCatching { req.onDelivered.invoke() }
     }
+
+    private data class PendingRequest(
+        val onFrame: (Image) -> Unit,
+        val onDelivered: () -> Unit
+    )
 
     /**
      * 持有投影权限并创建常驻 VirtualDisplay + ImageReader。整个过程只需调用一次，
@@ -86,24 +113,38 @@ class ScreenCaptureManager(
 
         // 屏幕镜像的 VirtualDisplay 生产者输出 RGBA_8888；必须按同格式创建 ImageReader，
         // 否则 acquireLatestImage() 抛 UnsupportedOperationException（0x1 vs 0x23）。
+        // maxImages 取 3：常驻保留最新帧会长期占用 1 个缓冲，留足余量避免生产者无空闲缓冲可写。
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
         imageReader = reader
         reader.setOnImageAvailableListener({ r ->
             // 运行在 HandlerThread 上：任何未捕获异常都会杀掉整个进程，必须整体兜住。
-            val cb = pendingFrame ?: return@setOnImageAvailableListener
-            pendingFrame = null
-            workerHandler?.removeCallbacks(deliveryTimeout)
             var image: Image? = null
             try {
-                image = r.acquireLatestImage()
-                if (image != null) safeDeliver(cb, image)
+                // 常驻消费：无论有无请求等待，都排空队列、只保留最新一帧。
+                while (true) {
+                    val next = runCatching { r.acquireLatestImage() }.getOrNull() ?: break
+                    image?.close()
+                    image = next
+                }
             } catch (e: Exception) {
-                Log.w(TAG, "frame callback failed: ${e.message}", e)
+                Log.w(TAG, "frame consume failed: ${e.message}", e)
             } catch (t: Throwable) {
-                Log.w(TAG, "frame callback crashed: ${t.message}", t)
-            } finally {
-                runCatching { image?.close() }
-                completeCapture()
+                Log.w(TAG, "frame consume crashed: ${t.message}", t)
+            }
+            if (image != null) {
+                runCatching { latestFrame?.close() }
+                latestFrame = image
+                lastFrameAtMs = System.currentTimeMillis()
+                frameCount++
+                starvationReported = false
+                // 有等待中的请求就立即交付；帧所有权移交给业务回调。
+                val req = pendingRequest
+                if (req != null) {
+                    pendingRequest = null
+                    workerHandler?.removeCallbacks(captureWaitTimeout)
+                    latestFrame = null
+                    deliver(req, image)
+                }
             }
         }, handler)
 
@@ -129,7 +170,7 @@ class ScreenCaptureManager(
 
     /**
      * 从常驻 ImageReader 取一帧。
-     * 优先直接交付队列里最新的一帧（静止画面无需等新帧）；队列为空才等待，且带超时兜底。
+     * 有持有的最新帧就直接交付（画面静止无需等新帧）；没有才登记等待请求并启动超时兜底。
      */
     fun captureOneFrame(
         onFrame: (image: Image) -> Unit,
@@ -142,46 +183,31 @@ class ScreenCaptureManager(
             onDelivered()
             return
         }
-        // 上一次请求可能因画面静止卡住：强制完成后再接新请求，绝不让 capturing 永久为 true。
-        if (capturing.get()) {
-            Log.w(TAG, "captureOneFrame: previous capture stuck, forcing previous delivery")
-            handler.removeCallbacks(deliveryTimeout)
-            pendingFrame = null
-            completeCapture()
-        }
-        capturing.set(true)
-        pendingDelivered = onDelivered
         handler.post {
-            var latest: Image? = null
-            try {
-                // 排空积压帧，保留最新一帧直接交付；避免「flush 完等新帧」在静止画面下永远等不到。
-                while (true) {
-                    val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: break
-                    latest?.close()
-                    latest = img
-                }
-                if (latest != null) {
-                    pendingFrame = null
-                    safeDeliver(onFrame, latest)
-                    runCatching { latest?.close() }
-                    latest = null
-                    completeCapture()
-                } else {
-                    // 队列为空：等下一帧并设置超时兜底。画面静止时该分支会高频出现，日志降级避免刷屏。
-                    pendingFrame = onFrame
-                    handler.postDelayed(deliveryTimeout, FRAME_TIMEOUT_MS)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "captureOneFrame failed: ${e.message}", e)
-                pendingFrame = null
-                completeCapture()
-            } finally {
-                runCatching { latest?.close() }
+            // 仍有等待中的请求时，新请求取代它（回调旧请求的交付完成，避免悬挂）。
+            pendingRequest?.let { old -> runCatching { old.onDelivered.invoke() } }
+            pendingRequest = null
+            handler.removeCallbacks(captureWaitTimeout)
+
+            val frame = latestFrame
+            latestFrame = null
+            if (frame != null) {
+                deliver(PendingRequest(onFrame, onDelivered), frame)
+            } else {
+                noteNoFrameAvailable()
+                pendingRequest = PendingRequest(onFrame, onDelivered)
+                handler.postDelayed(captureWaitTimeout, FRAME_TIMEOUT_MS)
             }
         }
     }
 
-    /** 交付一帧给业务回调，整体兜底防止回调异常杀进程。图片关闭由调用方负责。 */
+    /** 交付一帧给业务回调，随后回调交付完成；图片关闭由业务方负责。 */
+    private fun deliver(req: PendingRequest, image: Image) {
+        safeDeliver(req.onFrame, image)
+        runCatching { req.onDelivered.invoke() }
+    }
+
+    /** 交付一帧给业务回调，整体兜底防止回调异常杀进程。 */
     private fun safeDeliver(cb: (Image) -> Unit, image: Image) {
         try {
             cb(image)
@@ -194,19 +220,29 @@ class ScreenCaptureManager(
 
     /** 撤销尚未完成的取帧请求，避免旧帧/超时回调继续触发识别或弹框。 */
     fun cancelPendingRequest() {
-        if (!capturing.get()) return
-        workerHandler?.removeCallbacks(deliveryTimeout)
-        pendingFrame = null
-        pendingDelivered = null
-        capturing.set(false)
+        workerHandler?.removeCallbacks(captureWaitTimeout)
+        pendingRequest = null
     }
 
-    /** 复位取帧状态并回调交付完成（可能来自正常交付或超时兜底）。 */
-    private fun completeCapture() {
-        capturing.set(false)
-        val delivered = pendingDelivered
-        pendingDelivered = null
-        runCatching { delivered?.invoke() }
+    /** 请求拿不到新鲜帧：若生产者已有一段时间没产帧，则上报帧饥饿（节流）。 */
+    private fun noteNoFrameAvailable() {
+        if (lastFrameAtMs == 0L) return  // 从未收到过帧，不算「饥饿」，避免误导。
+        val gap = System.currentTimeMillis() - lastFrameAtMs
+        if (gap < FRAME_STALE_MS) return  // 帧刚产出不久，短暂空档属正常。
+        reportFrameStarvation("已 ${gap}ms 没有新帧")
+    }
+
+    /** 帧饥饿上报：节流 Log.w，并在每轮饥饿首次出现时写一条 StateLog。 */
+    private fun reportFrameStarvation(detail: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastStarvationLogMs >= FRAME_STARVATION_LOG_MS) {
+            lastStarvationLogMs = now
+            Log.w(TAG, "frame starvation: $detail（累计消费 $frameCount 帧）")
+        }
+        if (!starvationReported) {
+            starvationReported = true
+            runCatching { StateLog.log(context, "取帧诊断：$detail（累计消费 $frameCount 帧）") }
+        }
     }
 
     /** 彻底释放投影权限与所有资源（仅在服务销毁或投影失效时调用）。 */
@@ -215,13 +251,14 @@ class ScreenCaptureManager(
     }
 
     private fun clearProjection(stopProjection: Boolean) {
-        workerHandler?.removeCallbacks(deliveryTimeout)
+        workerHandler?.removeCallbacks(captureWaitTimeout)
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
-        pendingFrame = null
-        pendingDelivered = null
+        runCatching { latestFrame?.close() }
+        latestFrame = null
+        pendingRequest = null
 
         val proj = projection
         val cb = projectionCallback
@@ -234,7 +271,6 @@ class ScreenCaptureManager(
         workerThread?.quitSafely()
         workerThread = null
         workerHandler = null
-        capturing.set(false)
         if (stopProjection && proj != null) {
             runCatching { proj.stop() }
         }
@@ -242,12 +278,15 @@ class ScreenCaptureManager(
     }
 
     val isPrepared: Boolean get() = projection != null && virtualDisplay != null
-    val isCapturing: Boolean get() = capturing.get()
 
     companion object {
         private const val TAG = "ScreenCaptureManager"
         private const val VIRTUAL_DISPLAY_NAME = "UBoxCapture"
-        private const val MAX_IMAGES = 2
+        private const val MAX_IMAGES = 3
         private const val FRAME_TIMEOUT_MS = 3_000L
+        /** 超过该时长没有新帧即认为生产者「停帧」，开始帧饥饿诊断。 */
+        private const val FRAME_STALE_MS = 2_000L
+        /** 帧饥饿 Log.w 的节流间隔（毫秒）。 */
+        private const val FRAME_STARVATION_LOG_MS = 10_000L
     }
 }

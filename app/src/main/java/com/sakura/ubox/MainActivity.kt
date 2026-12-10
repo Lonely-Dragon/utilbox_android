@@ -25,6 +25,7 @@ import com.sakura.ubox.act.SwipeMode
 import com.sakura.ubox.ocr.OcrState
 import com.sakura.ubox.service.FloatingWindowService
 import com.sakura.ubox.util.AccessibilityPermission
+import com.sakura.ubox.util.StateLog
 import com.sakura.ubox.ui.theme.UBoxTheme
 
 class MainActivity : ComponentActivity() {
@@ -34,7 +35,6 @@ class MainActivity : ComponentActivity() {
     private var floatingRunning = mutableStateOf(false)
     private var targetPage = mutableStateOf(AppPage.Permission)
     private var showAccessibilityDialog = mutableStateOf(false)
-    private var taskRequestedBeforePermission = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity() {
         // 冷启动时若无障碍权限曾开过却丢失（如强行停止 App），主动弹窗引导恢复；
         // debug 包会先尝试静默恢复，失败才走这里。
         AccessibilityPermission.ensureEnabledOnStart(this) {
-            taskRequestedBeforePermission.value = true
+            StateLog.log(this, "无障碍权限曾开启但当前已丢失，引导用户恢复")
             showAccessibilityDialog.value = true
         }
         refreshState()
@@ -87,10 +87,9 @@ class MainActivity : ComponentActivity() {
         if (wasGranted && !accessibilityGranted.value) {
             showAccessibilityDialog.value = true
         }
-        // 之前在权限缺失时点过「启动」，已回来授权则自动继续启动
-        if (taskRequestedBeforePermission.value && accessibilityGranted.value) {
-            taskRequestedBeforePermission.value = false
-            UBoxTaskState.setRunning(true)
+        // 权限已恢复：弹窗使命完成，立即收起
+        if (accessibilityGranted.value) {
+            showAccessibilityDialog.value = false
         }
         startFloatingServiceIfReady()
     }
@@ -102,8 +101,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshState() {
-        overlayGranted.value = Settings.canDrawOverlays(this)
-        accessibilityGranted.value = AccessibilityPermission.isEnabled(this)
+        val overlay = Settings.canDrawOverlays(this)
+        val a11y = AccessibilityPermission.isEnabled(this)
+        if (overlay != overlayGranted.value) {
+            StateLog.log(this, "悬浮窗权限变化：${if (overlay) "已授予" else "已丢失"}")
+        }
+        if (a11y != accessibilityGranted.value) {
+            StateLog.log(this, "无障碍权限变化：${if (a11y) "已授予" else "已丢失"}")
+        }
+        overlayGranted.value = overlay
+        accessibilityGranted.value = a11y
         floatingRunning.value = FloatingWindowService.isRunning
     }
 
@@ -177,7 +184,6 @@ class MainActivity : ComponentActivity() {
         }
         refreshState()
         if (!accessibilityGranted.value) {
-            taskRequestedBeforePermission.value = true
             showAccessibilityDialog.value = true
             return
         }
@@ -512,6 +518,7 @@ object UBoxTaskState {
     private const val KEY_SWIPE_MODE = "swipe_mode"
 
     private var prefs: SharedPreferences? = null
+    private var appContext: Context? = null
 
     @Volatile
     var isRunning: Boolean = false
@@ -589,6 +596,7 @@ object UBoxTaskState {
     fun init(context: Context) {
         val stored = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = stored
+        appContext = context.applicationContext
         // 日志不持久化，每次启动都清空
         clearStatus()
         intervalSeconds = stored.getLong(KEY_INTERVAL_SECONDS, intervalSeconds).coerceAtLeast(1L)
@@ -604,6 +612,12 @@ object UBoxTaskState {
     fun setRunning(running: Boolean) {
         if (isRunning == running) return
         isRunning = running
+        appContext?.let {
+            StateLog.log(
+                it,
+                "自动滑动任务${if (running) "启动" else "停止"}（间隔=${intervalSeconds}s，次数=${pollCount}，模式=${swipeMode.label}）"
+            )
+        }
         listeners.forEach { it(running) }
     }
 
