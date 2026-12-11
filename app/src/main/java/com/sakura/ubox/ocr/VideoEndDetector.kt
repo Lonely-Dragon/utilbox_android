@@ -5,86 +5,71 @@ import android.media.Image
 /**
  * 快手「自动重播」场景的视频播完检测。
  *
- * 不依赖 OCR 文字或无障碍节点，而是把画面中心区域压成 8×8 灰度 aHash 指纹：
- * 视频循环回到开头时，当前帧指纹会和若干秒前记录过的开头帧高度相似，
- * 据此判定「上一条播完一轮」。
+ * 不依赖 OCR 文字或无障碍节点，而是把画面（横向全宽、纵向中间 20%–80%）压成
+ * 16×16 梯度 dHash 指纹（256 位，比较相邻像素亮度差，对压缩/亮度变化比 aHash 更稳）：
+ * 视频循环回到开头时，当前帧指纹会和若干秒前记录过的开头帧高度相似；
+ * 且需连续两帧都命中循环点才判「上一条播完一轮」（单帧命中按瞬时相似过滤）。
+ *
+ * 线程分工（三线程流水线见 [ReplayPipeline]）：
+ *  - 窗口侧 [record] / [clearWindow] 只允许帧线程（UBoxImageReader）调用：
+ *    指纹的截取、写入 64 秒窗口与过期清理由同一线程完成；
+ *  - 判定侧 [judge] / [resetJudge] 只允许判定线程（UBoxReplayDetect）调用；
+ *  - [history] 双线程共享，用 synchronized 保护；其余状态各归各线程。
  */
 class VideoEndDetector {
 
-    private data class Frame(val timeMs: Long, val hash: Long)
+    private data class Frame(val timeMs: Long, val hash: LongArray)
 
+    /** 64 秒指纹窗口：帧线程写入/清空，判定线程读取比对。 */
     private val history = ArrayDeque<Frame>()
-    private var lastHash: Long? = null
+
+    // ---------- 帧线程：窗口保存 / 清理 / 清空 ----------
+
+    /** 上一帧指纹（帧线程本地，用于判断当前帧是否静止画面）。 */
+    private var lastFpHash: LongArray? = null
+
+    /**
+     * 帧线程：把帧指纹写入窗口并清理超出窗口的过期帧。
+     * 静止帧不入窗（避免静态画面污染历史指纹）。
+     */
+    fun record(hash: LongArray, nowMs: Long) {
+        val previous = lastFpHash
+        lastFpHash = hash
+        if (previous != null && hamming(hash, previous) <= STATIC_DISTANCE) return
+        synchronized(history) {
+            history.addLast(Frame(nowMs, hash))
+            while (history.isNotEmpty() && nowMs - history.first().timeMs > HISTORY_WINDOW_MS) {
+                history.removeFirst()
+            }
+        }
+    }
+
+    /** 帧线程：清空指纹窗口（完播判定完成后、上滑切换下一条前调用）。 */
+    fun clearWindow() {
+        synchronized(history) { history.clear() }
+        lastFpHash = null
+    }
+
+    // ---------- 判定线程：完播判定 ----------
+
+    private var lastHash: LongArray? = null
     private var lastDetectMs = 0L
     /** 画面开始连续静止的时间戳；0 表示当前不在静止状态。 */
     private var staticSinceMs = 0L
-
-    /** 重新开始一轮检测（开启定时识别 / 上滑切换视频后调用）。 */
-    fun reset() {
-        history.clear()
-        lastHash = null
-        lastDetectMs = 0L
-        staticSinceMs = 0L
-    }
-
-    /**
-     * 从 Image 中心区域采样 8×8 像素生成 64 位 aHash。
-     * 跳过顶部/底部固定 UI；全黑或接近纯色的转场帧返回 null。
-     */
-    fun fingerprint(image: Image): Long? {
-        return try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val w = image.width
-            val h = image.height
-
-            val x0 = (w * 0.10f).toInt()
-            val x1 = (w * 0.90f).toInt()
-            val y0 = (h * 0.20f).toInt()
-            val y1 = (h * 0.80f).toInt()
-
-            val grays = IntArray(GRID * GRID)
-            var idx = 0
-            var sum = 0
-            for (gy in 0 until GRID) {
-                val py = y0 + (y1 - y0) * gy / (GRID - 1)
-                for (gx in 0 until GRID) {
-                    val px = x0 + (x1 - x0) * gx / (GRID - 1)
-                    val offset = py * rowStride + px * pixelStride
-                    if (offset + 2 >= buffer.capacity()) return null
-                    val r = buffer.get(offset).toInt() and 0xFF
-                    val g = buffer.get(offset + 1).toInt() and 0xFF
-                    val b = buffer.get(offset + 2).toInt() and 0xFF
-                    val gray = (r * 299 + g * 587 + b * 114) / 1000
-                    grays[idx++] = gray
-                    sum += gray
-                }
-            }
-            val avg = sum / grays.size
-            if (avg < 12 || avg > 245) return null
-
-            var hash = 0L
-            for (i in grays.indices) {
-                if (grays[i] > avg) hash = hash or (1L shl i)
-            }
-            hash
-        } catch (e: Exception) {
-            null
-        }
-    }
+    /** 首次命中循环点的帧的时间戳；0 表示无待确认候选。连续两帧命中才发 LOOP。 */
+    private var loopCandidateMs = 0L
 
     /** 一帧的检测结果：无 / 循环点命中 / 连续静止超时（均视为完播）。 */
     enum class DetectResult { NONE, LOOP, STATIC_TIMEOUT }
 
     /**
-     * 判定当前帧是否命中循环点，或画面是否已连续静止超时。
+     * 判定线程：判定当前帧是否命中循环点，或画面是否已连续静止超时。
      * 条件：
      * - 静止超时：与上一帧几乎一致且持续 ≥ [STATIC_TIMEOUT_MS]（广告页、静态片尾等）；
-     * - 循环点：与 [MIN_ANCHOR_AGE_MS] 之前的某帧汉明距离 ≤ [MAX_HASH_DISTANCE]，且本帧非静止。
+     * - 循环点：与 [MIN_ANCHOR_AGE_MS] 之前的某帧汉明距离 ≤ [MAX_HASH_DISTANCE]，且本帧非静止；
+     *   上一判定帧也须命中循环点（两帧间隔 ≤ [LOOP_CONFIRM_MAX_GAP_MS]），过滤瞬时相似。
      */
-    fun detect(hash: Long, nowMs: Long): DetectResult {
+    fun judge(hash: LongArray, nowMs: Long): DetectResult {
         val previous = lastHash
         lastHash = hash
         val isStatic = previous != null && hamming(hash, previous) <= STATIC_DISTANCE
@@ -100,11 +85,16 @@ class VideoEndDetector {
         if (staticSinceMs != 0L && nowMs - staticSinceMs >= STATIC_TIMEOUT_MS) {
             staticSinceMs = 0L
             lastDetectMs = nowMs
+            loopCandidateMs = 0L
             return DetectResult.STATIC_TIMEOUT
         }
 
-        // 循环点检测：静止帧不参与，避免污染历史指纹。
-        if (isStatic || nowMs - lastDetectMs < MIN_DETECT_INTERVAL_MS) return DetectResult.NONE
+        // 循环点检测：静止帧不参与比对，避免同一镜头误判；待确认候选一并作废。
+        if (isStatic) {
+            loopCandidateMs = 0L
+            return DetectResult.NONE
+        }
+        if (nowMs - lastDetectMs < MIN_DETECT_INTERVAL_MS) return DetectResult.NONE
 
         var matched = false
         synchronized(history) {
@@ -115,33 +105,109 @@ class VideoEndDetector {
                     break
                 }
             }
-            history.addLast(Frame(nowMs, hash))
-            while (history.isNotEmpty() && nowMs - history.first().timeMs > HISTORY_WINDOW_MS) {
-                history.removeFirst()
-            }
         }
-        if (matched) {
-            lastDetectMs = nowMs
-            return DetectResult.LOOP
+        if (!matched) {
+            loopCandidateMs = 0L
+            return DetectResult.NONE
         }
-        return DetectResult.NONE
+        // 首次命中只记候选；下一判定帧仍命中且间隔不过久才确认循环点。
+        if (loopCandidateMs == 0L || nowMs - loopCandidateMs > LOOP_CONFIRM_MAX_GAP_MS) {
+            loopCandidateMs = nowMs
+            return DetectResult.NONE
+        }
+        loopCandidateMs = 0L
+        lastDetectMs = nowMs
+        return DetectResult.LOOP
     }
 
-    private fun hamming(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
+    /** 判定线程：丢弃判定状态（上滑切换视频后调用；指纹窗口由帧线程另行清空）。 */
+    fun resetJudge() {
+        lastHash = null
+        lastDetectMs = 0L
+        staticSinceMs = 0L
+        loopCandidateMs = 0L
+    }
+
+    private fun hamming(a: LongArray, b: LongArray): Int {
+        var d = 0
+        for (i in a.indices) d += java.lang.Long.bitCount(a[i] xor b[i])
+        return d
+    }
+
+    /**
+     * 从 Image 采样生成 16×16 梯度 dHash 指纹（256 位，帧线程调用）：
+     * 横向全宽、纵向中间 20%–80%，采样 17×16 个灰度点，
+     * 每行左像素比右像素亮记 1，否则记 0。
+     */
+    fun fingerprint(image: Image): LongArray? {
+        return try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val w = image.width
+            val h = image.height
+
+            // 横向取全宽（100%），纵向取中间 20%–80%（避开上下状态栏/评论条）。
+            val x0 = 0
+            val x1 = w - 1
+            val y0 = (h * 0.20f).toInt()
+            val y1 = (h * 0.80f).toInt()
+
+            val grays = IntArray((GRID + 1) * GRID)
+            var idx = 0
+            var sum = 0
+            for (gy in 0 until GRID) {
+                val py = y0 + (y1 - y0) * gy / (GRID - 1)
+                for (gx in 0 until GRID + 1) {
+                    val px = x0 + (x1 - x0) * gx / GRID
+                    val offset = py * rowStride + px * pixelStride
+                    if (offset + 2 >= buffer.capacity()) return null
+                    val r = buffer.get(offset).toInt() and 0xFF
+                    val g = buffer.get(offset + 1).toInt() and 0xFF
+                    val b = buffer.get(offset + 2).toInt() and 0xFF
+                    val gray = (r * 299 + g * 587 + b * 114) / 1000
+                    grays[idx++] = gray
+                    sum += gray
+                }
+            }
+            val avg = sum / grays.size
+            if (avg < 12 || avg > 245) return null
+
+            val hash = LongArray(HASH_WORDS)
+            var bit = 0
+            for (gy in 0 until GRID) {
+                for (gx in 0 until GRID) {
+                    val left = grays[gy * (GRID + 1) + gx]
+                    val right = grays[gy * (GRID + 1) + gx + 1]
+                    if (left > right) hash[bit ushr 6] = hash[bit ushr 6] or (1L shl (bit and 63))
+                    bit++
+                }
+            }
+            hash
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     companion object {
-        private const val GRID = 8
-        /** 64 位中允许不同的位数（越小越严格）。 */
-        private const val MAX_HASH_DISTANCE = 6
+        /** dHash 网格：采样 (GRID+1)×GRID 个灰度点，生成 GRID×GRID = 256 位。 */
+        private const val GRID = 16
+        private const val HASH_WORDS = GRID * GRID / 64
+
+        /** 256 位中允许不同的位数（越小越严格）。 */
+        private const val MAX_HASH_DISTANCE = 40
         /** 少于 4 秒前的帧不作为循环锚点，避免同一镜头内误判。 */
         private const val MIN_ANCHOR_AGE_MS = 4_000L
-        /** 两次「播完」判定最小间隔。 */
-        private const val MIN_DETECT_INTERVAL_MS = 5_000L
+        /** 两次「播完」判定最小间隔（2 秒）。 */
+        private const val MIN_DETECT_INTERVAL_MS = 2_000L
         /** 历史窗口；短视频 64 秒足够覆盖一轮。 */
         private const val HISTORY_WINDOW_MS = 64_000L
         /** 连续静止多久视为完播（毫秒）。 */
         private const val STATIC_TIMEOUT_MS = 3_000L
         /** 与上一帧几乎一致视为静止画面（不参与循环指纹比对）。 */
-        private const val STATIC_DISTANCE = 2
+        private const val STATIC_DISTANCE = 8
+        /** 确认循环点的两帧之间最大间隔（毫秒）；超过则视为新一轮候选。 */
+        private const val LOOP_CONFIRM_MAX_GAP_MS = 3_000L
     }
 }

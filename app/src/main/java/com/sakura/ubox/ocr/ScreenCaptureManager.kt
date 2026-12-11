@@ -224,6 +224,16 @@ class ScreenCaptureManager(
         pendingRequest = null
     }
 
+    /**
+     * 把任务投递到取帧工作线程（UBoxImageReader，帧交付回调所在的同一线程），
+     * 供需要与帧处理串行的业务（如清空指纹窗口）使用。
+     * 投影未就绪 / 已释放时返回 false。
+     */
+    fun postToFrameThread(action: () -> Unit): Boolean {
+        val handler = workerHandler ?: return false
+        return handler.post(action)
+    }
+
     /** 请求拿不到新鲜帧：若生产者已有一段时间没产帧，则上报帧饥饿（节流）。 */
     private fun noteNoFrameAvailable() {
         if (lastFrameAtMs == 0L) return  // 从未收到过帧，不算「饥饿」，避免误导。

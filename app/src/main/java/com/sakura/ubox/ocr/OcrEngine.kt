@@ -50,7 +50,7 @@ class OcrEngine(context: Context) {
 
     /**
      * 与 [recognize] 相同，但可在 OCR 前把画面等比缩小（如 0.5 倍）以降低耗时。
-     * 用于定时检测等高频场景。
+     * 用于定时检测等高频场景。返回坐标会除回 scale，仍是屏幕绝对像素坐标。
      */
     fun recognize(image: Image, scale: Float): List<RecognizedText> {
         if (!ensureInit()) return emptyList()
@@ -79,10 +79,10 @@ class OcrEngine(context: Context) {
                 }
                 items += RecognizedText(
                     text = label,
-                    left = left.toFloat(),
-                    top = top.toFloat(),
-                    right = right.toFloat(),
-                    bottom = bottom.toFloat()
+                    left = left / scale,
+                    top = top / scale,
+                    right = right / scale,
+                    bottom = bottom / scale
                 )
             }
             Log.d(TAG, "PaddleOCR(ncnn) recognized ${items.size} blocks")
