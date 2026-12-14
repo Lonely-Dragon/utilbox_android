@@ -53,43 +53,58 @@ class OcrEngine(context: Context) {
      * 用于定时检测等高频场景。返回坐标会除回 scale，仍是屏幕绝对像素坐标。
      */
     fun recognize(image: Image, scale: Float): List<RecognizedText> {
-        if (!ensureInit()) return emptyList()
-        val bitmap = rgbaToBitmap(image, scale) ?: return emptyList()
+        val bitmap = prepareBitmap(image, scale) ?: return emptyList()
         return try {
-            val result = ocr.detectBitmap(bitmap)
-            if (result == null) {
-                Log.w(TAG, "PaddleOCR(ncnn) run failed")
-                return emptyList()
-            }
-            val items = mutableListOf<RecognizedText>()
-            for (model in result.textLines) {
-                val label = model.text.trim()
-                if (label.isEmpty()) continue
-                val points = model.points
-                if (points.isEmpty()) continue
-                var left = Int.MAX_VALUE
-                var top = Int.MAX_VALUE
-                var right = Int.MIN_VALUE
-                var bottom = Int.MIN_VALUE
-                for (p in points) {
-                    left = minOf(left, p.x)
-                    top = minOf(top, p.y)
-                    right = maxOf(right, p.x)
-                    bottom = maxOf(bottom, p.y)
-                }
-                items += RecognizedText(
-                    text = label,
-                    left = left / scale,
-                    top = top / scale,
-                    right = right / scale,
-                    bottom = bottom / scale
-                )
-            }
-            Log.d(TAG, "PaddleOCR(ncnn) recognized ${items.size} blocks")
-            items
+            recognizeBitmap(bitmap, scale)
         } finally {
             bitmap.recycle()
         }
+    }
+
+    /**
+     * 帧线程调用：把 Image 转成（可按 scale 降采样的）Bitmap 后立即交出，
+     * 调用方应在返回后立刻 close 原 Image，避免长时间占用 ImageReader 缓冲。
+     * 返回的 Bitmap 由后续 [recognizeBitmap] 的调用方负责 recycle。
+     */
+    fun prepareBitmap(image: Image, scale: Float = 1f): Bitmap? = rgbaToBitmap(image, scale)
+
+    /**
+     * OCR 线程调用：识别已转换好的 Bitmap，返回屏幕绝对像素坐标的文字块。
+     * @param scale 该 Bitmap 相对屏幕的缩放比例，用于把识别坐标除回屏幕坐标。
+     */
+    fun recognizeBitmap(bitmap: Bitmap, scale: Float): List<RecognizedText> {
+        if (!ensureInit()) return emptyList()
+        val result = ocr.detectBitmap(bitmap)
+        if (result == null) {
+            Log.w(TAG, "PaddleOCR(ncnn) run failed")
+            return emptyList()
+        }
+        val items = mutableListOf<RecognizedText>()
+        for (model in result.textLines) {
+            val label = model.text.trim()
+            if (label.isEmpty()) continue
+            val points = model.points
+            if (points.isEmpty()) continue
+            var left = Int.MAX_VALUE
+            var top = Int.MAX_VALUE
+            var right = Int.MIN_VALUE
+            var bottom = Int.MIN_VALUE
+            for (p in points) {
+                left = minOf(left, p.x)
+                top = minOf(top, p.y)
+                right = maxOf(right, p.x)
+                bottom = maxOf(bottom, p.y)
+            }
+            items += RecognizedText(
+                text = label,
+                left = left / scale,
+                top = top / scale,
+                right = right / scale,
+                bottom = bottom / scale
+            )
+        }
+        Log.d(TAG, "PaddleOCR(ncnn) recognized ${items.size} blocks")
+        return items
     }
 
     /**

@@ -10,11 +10,16 @@ import android.media.Image
  * 视频循环回到开头时，当前帧指纹会和若干秒前记录过的开头帧高度相似；
  * 且需连续两帧都命中循环点才判「上一条播完一轮」（单帧命中按瞬时相似过滤）。
  *
+ * 循环点判定有两条路径：强匹配（汉明距离 ≤ [STRONG_MATCH_DISTANCE]、锚点间隔
+ * ≥ [STRONG_ANCHOR_MIN_AGE_MS]）让循环周期短于 4 秒的视频第一遍就能命中；
+ * 常规匹配保留 4 秒锚点门槛，防同一镜头内相似画面误判。
+ *
  * 线程分工（三线程流水线见 [ReplayPipeline]）：
  *  - 窗口侧 [record] / [clearWindow] 只允许帧线程（UBoxImageReader）调用：
  *    指纹的截取、写入 64 秒窗口与过期清理由同一线程完成；
  *  - 判定侧 [judge] / [resetJudge] 只允许判定线程（UBoxReplayDetect）调用；
- *  - [history] 双线程共享，用 synchronized 保护；其余状态各归各线程。
+ *  - [history] 双线程共享，用 synchronized 保护；其余状态各归各线程，
+ *    跨线程读取的字段用 @Volatile 标注。
  */
 class VideoEndDetector {
 
@@ -28,11 +33,21 @@ class VideoEndDetector {
     /** 上一帧指纹（帧线程本地，用于判断当前帧是否静止画面）。 */
     private var lastFpHash: LongArray? = null
 
+    /** 窗口清空后第一帧的时间戳（帧线程写、其他线程读）：用于计算「本条视频已播多久」。 */
+    @Volatile
+    var videoStartMs = 0L
+        private set
+
+    /** 最近一次确认循环点时命中帧的锚点间隔（≈ 本条视频的循环周期）；判定线程写，0 表示未知。 */
+    @Volatile
+    var lastLoopPeriodMs = 0L
+
     /**
      * 帧线程：把帧指纹写入窗口并清理超出窗口的过期帧。
      * 静止帧不入窗（避免静态画面污染历史指纹）。
      */
     fun record(hash: LongArray, nowMs: Long) {
+        if (videoStartMs == 0L) videoStartMs = nowMs
         val previous = lastFpHash
         lastFpHash = hash
         if (previous != null && hamming(hash, previous) <= STATIC_DISTANCE) return
@@ -48,6 +63,8 @@ class VideoEndDetector {
     fun clearWindow() {
         synchronized(history) { history.clear() }
         lastFpHash = null
+        videoStartMs = 0L
+        lastLoopPeriodMs = 0L
     }
 
     // ---------- 判定线程：完播判定 ----------
@@ -66,8 +83,11 @@ class VideoEndDetector {
      * 判定线程：判定当前帧是否命中循环点，或画面是否已连续静止超时。
      * 条件：
      * - 静止超时：与上一帧几乎一致且持续 ≥ [STATIC_TIMEOUT_MS]（广告页、静态片尾等）；
-     * - 循环点：与 [MIN_ANCHOR_AGE_MS] 之前的某帧汉明距离 ≤ [MAX_HASH_DISTANCE]，且本帧非静止；
-     *   上一判定帧也须命中循环点（两帧间隔 ≤ [LOOP_CONFIRM_MAX_GAP_MS]），过滤瞬时相似。
+     * - 循环点强匹配：与间隔 ≥ [STRONG_ANCHOR_MIN_AGE_MS] 的某帧汉明距离 ≤ [STRONG_MATCH_DISTANCE]
+     *   ——精确循环的帧几乎一致，无需 4 秒锚点，短周期视频第一遍即可判定；
+     * - 循环点常规匹配：与 [MIN_ANCHOR_AGE_MS] 之前的某帧汉明距离 ≤ [MAX_HASH_DISTANCE]；
+     *   两者都要求上一判定帧也命中循环点（两帧间隔 ≤ [LOOP_CONFIRM_MAX_GAP_MS]），
+     *   过滤瞬时相似。
      */
     fun judge(hash: LongArray, nowMs: Long): DetectResult {
         val previous = lastHash
@@ -97,11 +117,24 @@ class VideoEndDetector {
         if (nowMs - lastDetectMs < MIN_DETECT_INTERVAL_MS) return DetectResult.NONE
 
         var matched = false
+        var matchedAgeMs = 0L
         synchronized(history) {
             for (frame in history) {
-                if (nowMs - frame.timeMs < MIN_ANCHOR_AGE_MS) continue
-                if (hamming(hash, frame.hash) <= MAX_HASH_DISTANCE) {
+                val age = nowMs - frame.timeMs
+                // 间隔不足 STRONG_ANCHOR_MIN_AGE_MS 的帧跳过：相邻帧相似，两条路径都不参与比对。
+                if (age < STRONG_ANCHOR_MIN_AGE_MS) continue
+                val distance = hamming(hash, frame.hash)
+                // 强匹配：精确循环帧几乎一致，短周期视频第一遍即可命中循环点
+                // （否则要等 4 秒锚点成立，短视频得播到第 2~4 遍才被切走）。
+                if (distance <= STRONG_MATCH_DISTANCE) {
                     matched = true
+                    matchedAgeMs = age
+                    break
+                }
+                // 常规匹配：保留 4 秒锚点门槛，防同一镜头内相似画面误判。
+                if (age >= MIN_ANCHOR_AGE_MS && distance <= MAX_HASH_DISTANCE) {
+                    matched = true
+                    matchedAgeMs = age
                     break
                 }
             }
@@ -117,6 +150,7 @@ class VideoEndDetector {
         }
         loopCandidateMs = 0L
         lastDetectMs = nowMs
+        lastLoopPeriodMs = matchedAgeMs
         return DetectResult.LOOP
     }
 
@@ -126,6 +160,7 @@ class VideoEndDetector {
         lastDetectMs = 0L
         staticSinceMs = 0L
         loopCandidateMs = 0L
+        lastLoopPeriodMs = 0L
     }
 
     private fun hamming(a: LongArray, b: LongArray): Int {
@@ -197,6 +232,10 @@ class VideoEndDetector {
 
         /** 256 位中允许不同的位数（越小越严格）。 */
         private const val MAX_HASH_DISTANCE = 40
+        /** 强匹配距离：精确循环的帧几乎一致，≤ 该值即视为命中循环点（短周期视频自适应锚点）。 */
+        private const val STRONG_MATCH_DISTANCE = 25
+        /** 强匹配锚点最小间隔：间隔不足该值的帧按相邻帧相似跳过，不参与比对。 */
+        private const val STRONG_ANCHOR_MIN_AGE_MS = 1_500L
         /** 少于 4 秒前的帧不作为循环锚点，避免同一镜头内误判。 */
         private const val MIN_ANCHOR_AGE_MS = 4_000L
         /** 两次「播完」判定最小间隔（2 秒）。 */

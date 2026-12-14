@@ -32,28 +32,44 @@ object AccessibilityPermission {
     }
 
     /**
-     * 冷启动时恢复无障碍权限，并通过 [onLostAfterGrant] 通知「曾授权、现在丢了」的场景。
-     *
-     * 系统硬限制：强行停止会禁用无障碍服务，普通应用无法靠代码静默重新开启。
-     * 这里先尝试写回系统设置——只有设备通过 adb 授予 WRITE_SECURE_SETTINGS 时才会成功
-     * （通常是调试机）；否则写入会抛异常被捕获，退化为回调让 UI 主动弹窗引导。
+     * 权限真正到手的瞬间落盘「曾启用」（服务 onServiceConnected / 检测到已启用时调用）。
+     * 只靠 MainActivity.onCreate 采样会漏掉「进程活着时授予、之后被系统摘除」的场景。
      */
-    fun ensureEnabledOnStart(context: Context, onLostAfterGrant: () -> Unit) {
+    fun markEnabled(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val wasEnabledBefore = isEnabled(context) || prefs.getBoolean(KEY_ONCE_ENABLED, false)
+        if (!prefs.getBoolean(KEY_ONCE_ENABLED, false)) {
+            prefs.edit().putBoolean(KEY_ONCE_ENABLED, true).apply()
+        }
+    }
 
+    /** 当前启用，或历史上曾启用过——静默恢复的门槛。 */
+    fun hasBeenEnabled(context: Context): Boolean {
+        if (isEnabled(context)) return true
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ONCE_ENABLED, false)
+    }
+
+    /**
+     * 曾授予但当前丢失时静默写回系统设置（需 WRITE_SECURE_SETTINGS，通常调试机已 adb 授予）。
+     * 未曾授予过则不做任何改动；成功会同步刷新 once_enabled。
+     */
+    fun tryRestoreSilently(context: Context): Boolean {
         if (isEnabled(context)) {
-            prefs.edit().putBoolean(KEY_ONCE_ENABLED, true).apply()
+            markEnabled(context)
+            return true
+        }
+        if (!hasBeenEnabled(context)) return false
+        val restored = trySilentRestore(context)
+        if (restored) markEnabled(context)
+        return restored
+    }
+
+    fun ensureEnabledOnStart(context: Context, onLostAfterGrant: () -> Unit) {
+        if (tryRestoreSilently(context)) {
+            Log.d(TAG, "无障碍权限已启用（或已静默恢复）")
             return
         }
-
-        if (trySilentRestore(context)) {
-            prefs.edit().putBoolean(KEY_ONCE_ENABLED, true).apply()
-            Log.d(TAG, "已静默恢复无障碍权限")
-            return
-        }
-
-        if (wasEnabledBefore) {
+        if (hasBeenEnabled(context)) {
             Log.d(TAG, "无障碍权限曾开启但当前已丢失，通知 UI 引导")
             onLostAfterGrant()
         }

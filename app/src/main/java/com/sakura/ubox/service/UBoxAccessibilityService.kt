@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.sakura.ubox.UBoxTaskState
 import com.sakura.ubox.act.read_vedio
+import com.sakura.ubox.util.AccessibilityPermission
 import com.sakura.ubox.util.StateLog
 
 class UBoxAccessibilityService : AccessibilityService() {
@@ -35,6 +36,8 @@ class UBoxAccessibilityService : AccessibilityService() {
         }
         Log.d(TAG, "accessibility service connected")
         StateLog.log(this, "无障碍服务已连接（自动滑动可用）")
+        // 服务真正连上的瞬间落盘「曾启用」，供以后被摘除/进程重启后静默恢复。
+        AccessibilityPermission.markEnabled(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

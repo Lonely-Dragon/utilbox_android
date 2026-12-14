@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshState() {
         val overlay = Settings.canDrawOverlays(this)
         val a11y = AccessibilityPermission.isEnabled(this)
+        if (a11y) AccessibilityPermission.markEnabled(this)
         if (overlay != overlayGranted.value) {
             StateLog.log(this, "悬浮窗权限变化：${if (overlay) "已授予" else "已丢失"}")
         }

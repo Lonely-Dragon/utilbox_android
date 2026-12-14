@@ -55,28 +55,75 @@ class ScreenCaptureService : Service() {
     private val replayPipeline = ReplayPipeline(
         context = this,
         detector = videoEndDetector,
-        onDetectionFinished = { onVideoFinished("检测到视频重播（本条已播完）") },
+        onDetectionFinished = { result -> onVideoFinished(describeFinishResult(result)) },
         onSwipeUp = { performReplaySwipe() },
     )
+
+    /** 完播判定原因文案：区分循环点/连续静止，并附本条已播时长与循环周期，便于诊断"哪类视频被切晚"。 */
+    private fun describeFinishResult(result: VideoEndDetector.DetectResult): String {
+        val elapsedText = playbackElapsedSeconds()?.let { "，已播 ${it}s" } ?: ""
+        return when (result) {
+            VideoEndDetector.DetectResult.LOOP -> {
+                val periodS = videoEndDetector.lastLoopPeriodMs / 1000
+                val periodText = if (periodS > 0) "，循环周期约 ${periodS}s" else ""
+                "检测到视频重播（本条已播完$elapsedText$periodText）"
+            }
+            VideoEndDetector.DetectResult.STATIC_TIMEOUT ->
+                "画面连续静止，按完播处理$elapsedText"
+            VideoEndDetector.DetectResult.NONE -> "完播判定（未知类型）$elapsedText"
+        }
+    }
+
+    /** 当前视频首帧至今的秒数；窗口刚清空、尚无帧记录时返回 null。 */
+    private fun playbackElapsedSeconds(): Long? {
+        val start = videoEndDetector.videoStartMs
+        if (start <= 0L) return null
+        return (System.currentTimeMillis() - start) / 1000
+    }
     /** 37 帧兜底计数：仅帧线程访问——handleFrame 每处理一帧加一，清窗时清零。 */
     private var replayFrameCount = 0
     /** 「识别到口令/短剧后立即上滑」的冷却时间（毫秒），防止同一画面未消失时反复上滑。OCR 线程访问，故 @Volatile。 */
     @Volatile
     private var instantSwipeCooldownMs = 0L
 
+    /**
+     * 「进入直播间」延迟上滑的具名任务 + 门闩：同一时刻只允许一个待执行的延迟上滑。
+     * 弹窗持续存在时 OCR 每秒都会重复识别到，若每次都重排 12 秒延迟任务，队列会堆积成
+     * 「每 5 秒滑一次」（冷却 5s < 延迟 12s）。门闩保证首次排定后不再重排，到点执行一次。
+     * 门闩由 OCR 线程置位、主线程回调清除，故用 AtomicBoolean。
+     */
+    private val liveRoomSwipePending = AtomicBoolean(false)
+    private val pendingLiveRoomSwipe = Runnable {
+        liveRoomSwipePending.set(false)
+        // 当前视频已被判定完播（完播上滑正在执行）：本任务针对的是旧画面，
+        // 直接丢弃，避免与完播管线抢跑造成 1.5 秒内连滑两次。
+        if (OcrState.isVideoFinished) {
+            StateLog.log(this@ScreenCaptureService, "视频已完播，跳过直播间上滑")
+            return@Runnable
+        }
+        if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
+            // 上滑成功后设冷却，防止滑走后残留画面在短期内重复触发新一轮延迟上滑。
+            instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
+            UBoxTaskStateBridge.setStatus("识别到「进入直播间」，已上滑")
+            StateLog.log(this@ScreenCaptureService, "识别到「进入直播间」，已上滑")
+            resetReplayFrameBudget()
+        } else {
+            UBoxTaskStateBridge.setStatus("识别到「进入直播间」，但无障碍服务未就绪")
+        }
+    }
+
+    private fun cancelPendingLiveRoomSwipe() {
+        liveRoomSwipePending.set(false)
+        mainHandler.removeCallbacks(pendingLiveRoomSwipe)
+    }
     /** 识别到「进直播间」弹窗后上滑跳过（BOTTOM_UP 模式），延迟 12 秒后执行。 */
     private fun swipeUpForLiveRoom() {
+        // 冷却检查：上一次上滑后短期内不再触发。
         if (System.currentTimeMillis() < instantSwipeCooldownMs) return
-        instantSwipeCooldownMs = System.currentTimeMillis() + LIVE_ROOM_SWIPE_COOLDOWN_MS
-        mainHandler.postDelayed({
-            if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
-                UBoxTaskStateBridge.setStatus("识别到「进入直播间」，已上滑")
-                StateLog.log(this, "识别到「进入直播间」，已上滑")
-                resetReplayFrameBudget()
-            } else {
-                UBoxTaskStateBridge.setStatus("识别到「进入直播间」，但无障碍服务未就绪")
-            }
-        }, OCR_PROMPT_SWIPE_DELAY_MS)
+        // 已有待执行的延迟上滑则不再重排：保持首次排定的 12 秒时刻，杜绝堆积。
+        if (!liveRoomSwipePending.compareAndSet(false, true)) return
+        StateLog.log(this, "识别到「进入直播间」，${OCR_PROMPT_SWIPE_DELAY_MS / 1000} 秒后上滑")
+        mainHandler.postDelayed(pendingLiveRoomSwipe, OCR_PROMPT_SWIPE_DELAY_MS)
     }
 
     /** 识别到「短剧」后立即上滑（BOTTOM_UP 模式）。 */
@@ -86,6 +133,8 @@ class ScreenCaptureService : Service() {
         if (UBoxAccessibilityService.requestSwipeUpBottomUp()) {
             UBoxTaskStateBridge.setStatus("识别到「短剧」，已上滑")
             StateLog.log(this, "识别到「短剧」，已上滑")
+            // 已切到下一条：丢弃仍排给旧画面的直播间延迟上滑。
+            cancelPendingLiveRoomSwipe()
             resetReplayFrameBudget()
         } else {
             UBoxTaskStateBridge.setStatus("识别到「短剧」，但无障碍服务未就绪")
@@ -107,6 +156,8 @@ class ScreenCaptureService : Service() {
         if (UBoxAccessibilityService.requestSwipeUp()) {
             UBoxTaskStateBridge.setStatus("$reason，已上滑")
             StateLog.log(this, "$reason，已上滑")
+            // 已切到下一条：丢弃仍排给旧画面的直播间延迟上滑，避免连滑两次。
+            cancelPendingLiveRoomSwipe()
             // 上滑跳过也是一次切视频，下一条视频重新计 37 帧兜底。
             resetReplayFrameBudget()
         } else {
@@ -252,8 +303,9 @@ class ScreenCaptureService : Service() {
             StateLog.log(this, "定时识别[$mode]已开启，每 ${interval / 1000} 秒一次")
             periodicRunnable.run()
         } else if (!enabled) {
-            // 立即取消在途取帧并清掉识别中状态，不等旧帧回调。
+            // 立即取消在途取帧、待执行的延迟上滑并清掉识别中状态，不等旧帧回调。
             capture?.cancelPendingRequest()
+            cancelPendingLiveRoomSwipe()
             ocrWorker?.cancelPending()
             OcrState.setRecognizing(false)
             UBoxTaskStateBridge.setStatus("定时识别已关闭")
@@ -344,33 +396,39 @@ class ScreenCaptureService : Service() {
         OcrState.setRecognizing(true)
         // 快手重播检测：帧线程生成指纹、写入 64 秒窗口并清理过期帧，随后把帧指纹发给
         // 判定线程做完了判定（循环点 / 连续静止）；「点击进入直播间」/「短剧」口令 OCR 不在
-        // 帧线程同步做，而是把图像所有权移交专用 OCR 线程（UBoxOcr）持续识别，帧线程只
-        // 负责取帧 + 指纹 + 投递，避免 ~700ms 全屏 OCR 阻塞取帧、饿死静止检测。
+        // 帧线程同步做，而是把图像转成 Bitmap 后移交专用 OCR 线程（UBoxOcr）持续识别，
+        // 帧线程只负责取帧 + 指纹 + 转码 + 投递，避免 ~700ms 全屏 OCR 阻塞取帧、饿死静止检测。
         if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) {
-            var handedOff = false
             try {
                 // 37 帧兜底：取满帧数仍未收到完播判定信号，直接在帧线程按完播处理
                 //（清空指纹窗口并信号动作线程立即上滑）。
                 replayFrameCount++
                 if (replayFrameCount >= REPLAY_FRAME_LIMIT && !OcrState.isVideoFinished) {
-                    onVideoFinished("已取满 $REPLAY_FRAME_LIMIT 帧仍未检测到完播，按完播处理")
+                    val elapsedText = playbackElapsedSeconds()?.let { "（已播 ${it}s）" } ?: ""
+                    onVideoFinished("已取满 $REPLAY_FRAME_LIMIT 帧仍未检测到完播，按完播处理$elapsedText")
                 }
                 val nowMs = System.currentTimeMillis()
                 val hash = videoEndDetector.fingerprint(image)
                 if (hash != null) {
                     videoEndDetector.record(hash, nowMs)
-                    replayPipeline.submitForJudge(hash, nowMs)
+                    // 消极触发：第 6 帧起每多一帧才投递一次完播判定信号；
+                    // 判定线程忙（上一次判定未完成）时由 ReplayPipeline 直接丢弃该信号。
+                    if (replayFrameCount >= FINISH_CHECK_START_FRAME) {
+                        replayPipeline.requestFinishCheck(hash, nowMs)
+                    }
                 }
-                // 图像所有权移交 OCR 线程；移交后本线程不再 close（由 OCR 线程关闭）。
+                // 帧线程把 Image 转成降采样 Bitmap 后立即释放原图（ImageReader 缓冲不能长期
+                // 占用，否则生产者无缓冲可写、帧流饿死）；只把 Bitmap 交给 OCR 线程。
                 val worker = ocrWorker
                 if (worker != null) {
-                    worker.submit(image)
-                    handedOff = true
+                    val bitmap = ocrEngine?.prepareBitmap(image, LIVE_ROOM_OCR_SCALE)
+                    if (bitmap != null) worker.submit(bitmap)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "replay frame failed: ${e.message}")
             } finally {
-                if (!handedOff) image.close()
+                // 无论是否移交，Image 一律在帧线程立即 close，绝不跨线程长期持有。
+                image.close()
                 busy.set(false)
                 OcrState.setRecognizing(false)
             }
@@ -428,16 +486,20 @@ class ScreenCaptureService : Service() {
         OcrState.setVideoFinished(true)
         UBoxTaskStateBridge.setStatus("$reason，即将上滑")
         StateLog.log(this, "完播处理：$reason")
+        // 视频即将被切走：取消仍排给本视频的直播间延迟上滑，避免与完播上滑抢跑连滑两次。
+        cancelPendingLiveRoomSwipe()
         if (OcrState.actionMode == OcrState.MODE_KUAISHOU_REPLAY) {
             mainHandler.removeCallbacks(periodicRunnable)
             // 信号帧线程：清空指纹窗口并清零帧计数，随后由帧线程信号动作线程上滑。
             val posted = capture?.postToFrameThread {
                 resetReplayFrameState()
+                replayPipeline.releaseJudgeBusy()
                 replayPipeline.signalSwipeUp()
             } == true
             if (!posted) {
                 // 帧线程已不在（投影释放中）：当前线程直接清窗并通知动作线程。
                 resetReplayFrameState()
+                replayPipeline.releaseJudgeBusy()
                 replayPipeline.signalSwipeUp()
             }
         }
@@ -493,6 +555,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(periodicRunnable)
         replayPipeline.cancelPendingSwipeUp()
+        cancelPendingLiveRoomSwipe()
         OcrState.setPeriodicEnabled(false)
         busy.set(false)
         capture?.release()
@@ -551,6 +614,8 @@ class ScreenCaptureService : Service() {
         private const val OCR_PROMPT_SWIPE_DELAY_MS = 12_000L
         /** 37 帧兜底：帧线程取满该帧数（约 37 秒）仍未收到完播判定信号则按完播处理。 */
         private const val REPLAY_FRAME_LIMIT = 37
+        /** 消极触发完播判定：取满该帧数后每多一帧才投递一次判定信号。 */
+        private const val FINISH_CHECK_START_FRAME = 6
         /** 取帧被暂停时的复查间隔（越短越能快速恢复，但不能太密）。 */
         private const val CAPTURE_SUSPEND_RECHECK_MS = 100L
         /** 直播间口令 OCR 前把画面缩到的比例，降低识别开销。 */

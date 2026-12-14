@@ -1,22 +1,24 @@
 package com.sakura.ubox.ocr
 
-import android.media.Image
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 
 /**
- * 专用 OCR 工作线程（UBoxOcr）：帧线程把图像移交过来，由本线程持续做识别。
+ * 专用 OCR 工作线程（UBoxOcr）：帧线程把图像转成 Bitmap 后移交过来，由本线程持续识别。
  *
- * 帧线程（UBoxImageReader）只负责取帧 + dHash 指纹 + 投递判定，不再同步做 OCR，
- * 避免 ~700ms 的全屏识别阻塞取帧、饿死静止检测。图像所有权随 [submit] 移交本线程，
- * 由本线程负责关闭（处理完或丢弃时）。
+ * 帧线程（UBoxImageReader）只负责取帧 + dHash 指纹 + 转 Bitmap + 投递判定，不再同步做 OCR；
+ * 原 Image 在帧线程转完 Bitmap 后立即 close，绝不长期占用 ImageReader 的有限缓冲（否则
+ * 生产者无缓冲可写、帧流饿死）。识别用 [engine] 的 [recognizeBitmap]，Bitmap 所有权随
+ * [submit] 移交本线程，由本线程负责 recycle（处理或丢弃时）。
  *
- * 收件箱「最新帧优先」：识别期间新到的帧会顶替并关闭尚未处理的旧帧，保证本线程
+ * 收件箱「最新帧优先」：识别期间新到的帧会 recycle 掉尚未处理的旧 Bitmap，保证本线程
  * 始终处理最新画面、不积压。识别回调 [onTexts] 在 OCR 线程上执行。
  */
 class OcrWorker(
     private val engine: OcrEngine,
+    /** Bitmap 相对屏幕的缩放比例，用于把识别坐标除回屏幕坐标。 */
     private val scale: Float,
     /** OCR 线程上回调：一帧识别出的文本列表。 */
     private val onTexts: (List<RecognizedText>) -> Unit,
@@ -27,47 +29,47 @@ class OcrWorker(
 
     private val lock = Any()
 
-    /** 待处理 / 处理中暂存的最新一帧；仅在本线程或 [lock] 内访问。 */
-    private var mailbox: Image? = null
+    /** 待处理 / 处理中暂存的最新 Bitmap；仅在本线程或 [lock] 内访问。 */
+    private var mailbox: Bitmap? = null
 
     @Volatile
     private var stopped = false
 
     /**
-     * 帧线程调用：把一帧移交给 OCR 线程。移交后图像所有权归本类，无论处理还是丢弃
-     * 都会被关闭，调用方不得再 close。服务已停止时直接关闭并返回。
+     * 帧线程调用：把一帧的 Bitmap 移交给 OCR 线程。移交后 Bitmap 所有权归本类，
+     * 无论处理还是丢弃都会被 recycle，调用方不得再 recycle。服务已停止时直接回收。
      */
-    fun submit(image: Image) {
+    fun submit(bitmap: Bitmap) {
         if (stopped) {
-            image.close()
+            bitmap.recycle()
             return
         }
-        val replaced: Image?
+        val replaced: Bitmap?
         synchronized(lock) {
             replaced = mailbox
-            mailbox = image
+            mailbox = bitmap
         }
-        replaced?.close()
+        replaced?.recycle()
         handler.post(drainTask)
     }
 
     private val drainTask = Runnable {
-        val img: Image?
+        val bmp: Bitmap?
         synchronized(lock) {
-            img = mailbox
+            bmp = mailbox
             mailbox = null
         }
-        if (img == null) return@Runnable
+        if (bmp == null) return@Runnable
         if (stopped) {
-            img.close()
+            bmp.recycle()
             return@Runnable
         }
         try {
-            onTexts(engine.recognize(img, scale))
+            onTexts(engine.recognizeBitmap(bmp, scale))
         } catch (e: Exception) {
             Log.w(TAG, "ocr frame failed: ${e.message}")
         } finally {
-            img.close()
+            bmp.recycle()
         }
     }
 
@@ -75,19 +77,19 @@ class OcrWorker(
     fun cancelPending() {
         handler.post {
             synchronized(lock) {
-                mailbox?.close()
+                mailbox?.recycle()
                 mailbox = null
             }
         }
     }
 
-    /** 关停 OCR 线程（仅服务销毁时调用）：不再接收新帧，关闭暂存帧，线程安全退出。 */
+    /** 关停 OCR 线程（仅服务销毁时调用）：不再接收新帧，回收暂存帧，线程安全退出。 */
     fun shutdown() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
         handler.post {
             synchronized(lock) {
-                mailbox?.close()
+                mailbox?.recycle()
                 mailbox = null
             }
         }

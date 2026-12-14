@@ -49,8 +49,8 @@
 ## 权限与启动相关
 
 ### 9. 无障碍权限自动恢复
-- **位置**: `AccessibilityPermission.kt` → `ensureEnabledOnStart()`
-- **逻辑**: 冷启动时尝试静默恢复无障碍权限（需要 WRITE_SECURE_SETTINGS），失败则通知 UI 引导用户手动开启
+- **位置**: `AccessibilityPermission.kt` → `markEnabled()` / `tryRestoreSilently()` / `ensureEnabledOnStart()`
+- **逻辑**: 服务真正连上或检测到已启用时，立即把「曾启用」落盘；进程冷启动（`UBoxApplication.onCreate`）与 MainActivity 启动时，若当前丢失但曾启用过，先静默写回系统设置（需要 WRITE_SECURE_SETTINGS），由系统自动重连无障碍服务；只有静默恢复失败才通知 UI 引导用户手动开启。不改变系统「强杀会摘除无障碍服务」的硬限制，恢复正常只需应用自身重启、无需用户再点开关。
 
 ### 10. 上滑方向配置
 - **位置**: `read_vedio.kt` → `SwipeMode`
