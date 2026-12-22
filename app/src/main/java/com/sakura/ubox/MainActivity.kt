@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.sakura.ubox.act.SwipeMode
-import com.sakura.ubox.ocr.OcrState
 import com.sakura.ubox.service.FloatingWindowService
 import com.sakura.ubox.util.AccessibilityPermission
 import com.sakura.ubox.util.StateLog
@@ -38,7 +37,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        OcrState.init(this)
         targetPage.value = pageFromIntent(intent)
         enableEdgeToEdge()
         setContent {
@@ -247,6 +245,7 @@ private fun ControlPanel(
     var selectedPage by rememberSaveable { mutableStateOf(targetPage) }
     var intervalSeconds by rememberSaveable { mutableStateOf(UBoxTaskState.intervalSeconds.toString()) }
     var pollCount by rememberSaveable { mutableStateOf(UBoxTaskState.pollCount.toString()) }
+    var modelInferUrl by rememberSaveable { mutableStateOf(UBoxTaskState.modelInferUrl) }
     var swipeMode by remember { mutableStateOf(UBoxTaskState.swipeMode) }
     var modeDropdownExpanded by remember { mutableStateOf(false) }
 
@@ -296,6 +295,7 @@ private fun ControlPanel(
                 modifier = Modifier.padding(innerPadding),
                 intervalSeconds = intervalSeconds,
                 pollCount = pollCount,
+                modelInferUrl = modelInferUrl,
                 swipeMode = swipeMode,
                 expanded = modeDropdownExpanded,
                 onExpandedChange = { modeDropdownExpanded = it },
@@ -314,6 +314,10 @@ private fun ControlPanel(
                         pollCount = value
                         value.toIntOrNull()?.let(UBoxTaskState::setPollCount)
                     }
+                },
+                onModelInferUrlChange = { value ->
+                    modelInferUrl = value
+                    UBoxTaskState.setModelInferUrl(value)
                 }
             )
         }
@@ -405,12 +409,14 @@ private fun SettingsPage(
     modifier: Modifier = Modifier,
     intervalSeconds: String,
     pollCount: String,
+    modelInferUrl: String,
     swipeMode: SwipeMode,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     onSwipeModeChange: (SwipeMode) -> Unit,
     onIntervalSecondsChange: (String) -> Unit,
-    onPollCountChange: (String) -> Unit
+    onPollCountChange: (String) -> Unit,
+    onModelInferUrlChange: (String) -> Unit
 ) {
     Column(
         modifier = modifier
@@ -471,6 +477,17 @@ private fun SettingsPage(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
         )
 
+        OutlinedTextField(
+            value = modelInferUrl,
+            onValueChange = onModelInferUrlChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("模型服务地址") },
+            placeholder = { Text(UBoxTaskState.DEFAULT_MODEL_INFER_URL) },
+            supportingText = { Text("MobileCLIP2-S2 推理服务 POST /infer，例如 http://电脑IP:8765/infer") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+        )
+
     }
 }
 
@@ -517,6 +534,9 @@ object UBoxTaskState {
     private const val KEY_INTERVAL_SECONDS = "interval_seconds"
     private const val KEY_POLL_COUNT = "poll_count"
     private const val KEY_SWIPE_MODE = "swipe_mode"
+    private const val KEY_MODEL_INFER_URL = "model_infer_url"
+
+    const val DEFAULT_MODEL_INFER_URL = "http://192.168.31.48:8765/infer"
 
     private var prefs: SharedPreferences? = null
     private var appContext: Context? = null
@@ -535,6 +555,10 @@ object UBoxTaskState {
 
     @Volatile
     var swipeMode: SwipeMode = SwipeMode.CENTER_UP
+        private set
+
+    @Volatile
+    var modelInferUrl: String = DEFAULT_MODEL_INFER_URL
         private set
 
     private val listeners = java.util.concurrent.CopyOnWriteArraySet<(Boolean) -> Unit>()
@@ -604,6 +628,8 @@ object UBoxTaskState {
         pollCount = stored.getInt(KEY_POLL_COUNT, pollCount).coerceAtLeast(1)
         val modeName = stored.getString(KEY_SWIPE_MODE, swipeMode.name)
         swipeMode = SwipeMode.entries.firstOrNull { it.name == modeName } ?: swipeMode
+        modelInferUrl = stored.getString(KEY_MODEL_INFER_URL, DEFAULT_MODEL_INFER_URL)
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MODEL_INFER_URL
     }
 
     fun toggle() {
@@ -640,6 +666,13 @@ object UBoxTaskState {
         if (mode == swipeMode) return
         swipeMode = mode
         prefs?.edit()?.putString(KEY_SWIPE_MODE, mode.name)?.apply()
+    }
+
+    fun setModelInferUrl(url: String) {
+        val value = url.trim()
+        if (value.isEmpty() || value == modelInferUrl) return
+        modelInferUrl = value
+        prefs?.edit()?.putString(KEY_MODEL_INFER_URL, value)?.apply()
     }
 
     fun addListener(listener: (Boolean) -> Unit) {

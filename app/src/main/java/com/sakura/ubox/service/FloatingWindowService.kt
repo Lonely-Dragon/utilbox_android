@@ -78,10 +78,10 @@ class FloatingWindowService : Service() {
 
     /**
      * 展开动画/拖动期间短暂暂停后台截屏取帧，把 CPU/图形带宽让给动画；
-     * 到期自动恢复。仅在定时识别开启时生效。
+     * 到期自动恢复。仅在定时识别或模型识别开启时生效。
      */
     private fun suspendCaptureBriefly(durationMs: Long) {
-        if (!OcrState.isPeriodicEnabled) return
+        if (!OcrState.isPeriodicEnabled && !OcrState.isModelEnabled) return
         OcrState.setCaptureSuspended(true)
         mainHandler.removeCallbacks(captureResumeRunnable)
         mainHandler.postDelayed(captureResumeRunnable, durationMs)
@@ -132,6 +132,7 @@ class FloatingWindowService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(captureResumeRunnable)
         mainHandler.removeCallbacks(hideLogPanelRunnable)
+        mainHandler.removeCallbacks(restartKillRunnable)
         OcrState.setCaptureSuspended(false)
         UBoxTaskState.removeListener(taskListener)
         UBoxTaskState.removeStatusListener(statusListener)
@@ -196,7 +197,7 @@ class FloatingWindowService : Service() {
         bubbleTouchView = bubble
         runCatching { windowManager.addView(bubble, bubbleTouchParams) }
 
-        // 两个按钮各自的透明触摸窗口，仅展开时存在
+        // 各菜单按钮各自的透明触摸窗口，仅展开时存在
         rebuildActionTouchViews(menu)
     }
 
@@ -454,15 +455,15 @@ class FloatingWindowService : Service() {
 
         private val centerRadius = dp(26).toFloat()
         private val itemRadius = dp(22).toFloat()
-        // 列表半径整体外扩 5dp
-        private val orbitRadius = centerRadius + itemRadius + dp(4) + dp(5)
+        // 列表半径整体外扩：原 5dp，本次再外扩 5dp（共 10dp）
+        private val orbitRadius = centerRadius + itemRadius + dp(4) + dp(5) + dp(5)
 
         val centerRadiusValue: Float get() = centerRadius
 
         val collapsedSize: Int = (centerRadius * 2 + dp(12)).toInt()
         val expandedSize: Int = ((orbitRadius + centerRadius + dp(8)) * 2).toInt()
 
-        /** 右侧半圆轨道：从 -100° 起顺时针展开 200°，五个按钮位于 -80° / -40° / 0° / +40° / +80°。 */
+        /** 右侧半圆轨道：从 -100° 起顺时针展开 200°，按钮按数量动态均匀分布在弧上。 */
         private val startAngle = -100f
         private val sweepAngle = 200f
 
@@ -523,17 +524,20 @@ class FloatingWindowService : Service() {
 
                     itemPaint.color = Color.parseColor(item.color)
                     canvas.drawCircle(ix, iy, itemRadius, itemPaint)
+                    val itemFontSize = if (item.label.length >= 4) sp(10).toFloat() else sp(12).toFloat()
+                    textPaint.textSize = itemFontSize
                     canvas.drawText(
                         item.label,
                         ix,
                         iy - (textPaint.descent() + textPaint.ascent()) / 2,
                         textPaint
                     )
+                    textPaint.textSize = sp(13).toFloat()
                     item.bounds.set(ix - itemRadius, iy - itemRadius, ix + itemRadius, iy + itemRadius)
                 }
             }
 
-            // 中心气泡：自动滑动任务优先（红），其次识别中（青），再其次定时识别运行中（紫），
+            // 中心气泡：自动滑动任务优先（红），其次识别中（青），再其次模型识别中（青绿）、定时识别运行中（紫），
             // 都不在时恢复默认蓝。文字同步切换，直接反映当前状态。
             val centerText: String
             val centerColor: String
@@ -544,6 +548,10 @@ class FloatingWindowService : Service() {
                 }
                 OcrState.isRecognizing -> {
                     centerText = "识别中"
+                    centerColor = COLOR_TEAL
+                }
+                OcrState.isModelEnabled -> {
+                    centerText = "模型中"
                     centerColor = COLOR_TEAL
                 }
                 OcrState.isPeriodicEnabled -> {
@@ -577,23 +585,32 @@ class FloatingWindowService : Service() {
             invalidate()
         }
 
-        private fun buildItems(): List<RadialItem> = listOf(
-            RadialItem(
-                if (running) "停止" else "开始",
-                if (running) COLOR_RED else COLOR_GREEN,
-                -80f,
-                RadialAction.TOGGLE
-            ),
-            RadialItem("OCR", COLOR_BLUE, -40f, RadialAction.OCR),
-            RadialItem(
-                if (OcrState.isPeriodicEnabled) "停识别" else "识别",
-                if (OcrState.isPeriodicEnabled) COLOR_RED else COLOR_PURPLE,
-                0f,
-                RadialAction.PERIODIC_OCR
-            ),
-            RadialItem("日志", COLOR_GRAY, 40f, RadialAction.LOG),
-            RadialItem("设置", COLOR_GRAY, 80f, RadialAction.SETTINGS)
-        )
+        private fun buildItems(): List<RadialItem> {
+            val specs = listOf(
+                Triple(
+                    if (running) "停止" else "开始",
+                    if (running) COLOR_RED else COLOR_GREEN,
+                    RadialAction.TOGGLE
+                ),
+                Triple(
+                    if (OcrState.isPeriodicEnabled) "停识别" else "识别",
+                    if (OcrState.isPeriodicEnabled) COLOR_RED else COLOR_PURPLE,
+                    RadialAction.PERIODIC_OCR
+                ),
+                Triple(
+                    if (OcrState.isModelEnabled) "停模型" else "模型识别",
+                    if (OcrState.isModelEnabled) COLOR_RED else COLOR_TEAL,
+                    RadialAction.MODEL_RECOGNITION
+                ),
+                Triple("日志", COLOR_GRAY, RadialAction.LOG),
+                Triple("设置", COLOR_GRAY, RadialAction.SETTINGS),
+                Triple("重启", COLOR_ORANGE, RadialAction.RESTART)
+            )
+            val step = sweepAngle / specs.size
+            return specs.mapIndexed { index, (label, color, action) ->
+                RadialItem(label, color, startAngle + step * (index + 0.5f), action)
+            }
+        }
 
         private fun animateExpansion(target: Float) {
             val start = expansionProgress
@@ -643,7 +660,7 @@ class FloatingWindowService : Service() {
         val bounds: RectF = RectF()
     )
 
-    private enum class RadialAction { TOGGLE, OCR, PERIODIC_OCR, LOG, SETTINGS }
+    private enum class RadialAction { TOGGLE, PERIODIC_OCR, MODEL_RECOGNITION, LOG, SETTINGS, RESTART }
 
     /** 气泡触摸窗口的处理：轻点展开/收起，拖动则移动整个悬浮窗。 */
     private fun handleBubbleTouch(event: MotionEvent): Boolean {
@@ -693,42 +710,23 @@ class FloatingWindowService : Service() {
     private fun handleAction(action: RadialAction) {
         when (action) {
             RadialAction.TOGGLE -> toggleAutoSwipeTask()
-            RadialAction.OCR -> startOcrCapture()
             RadialAction.PERIODIC_OCR -> togglePeriodicOcr()
+            RadialAction.MODEL_RECOGNITION -> toggleModelRecognition()
             RadialAction.LOG -> toggleLogPanel()
             RadialAction.SETTINGS -> openSettings()
+            RadialAction.RESTART -> restartApp()
         }
         setExpanded(false)
     }
 
-    /** 从悬浮窗点 OCR：服务常驻则直接复用投影截帧，否则走透明 Activity 授权。 */
-    private fun startOcrCapture() {
-        Log.d("FloatingWindowService", "startOcrCapture: resident=${ScreenCaptureService.isRunning}")
-        if (ScreenCaptureService.isRunning) {
-            // 投影已常驻，直接发 ACTION_CAPTURE，无需再次弹授权框。
-            val intent = Intent(this, ScreenCaptureService::class.java).apply {
-                action = ScreenCaptureService.ACTION_CAPTURE
-            }
-            startForegroundService(intent)
-        } else {
-            // 服务未常驻（进程被杀/首次未授权）：请求授权，成功后立刻截一帧。
-            try {
-                CapturePermissionActivity.launch(this, captureNow = true)
-            } catch (e: Exception) {
-                Log.e("FloatingWindowService", "startOcrCapture failed: ${e.message}", e)
-            }
-        }
-    }
-
-    /** 从悬浮窗点「识别」：开启/关闭定时识别（默认快手自动重播检测）。 */
+    /** 从悬浮窗点「识别」：开启/关闭识别（快手完播检测，唯一识别链路）。 */
     private fun togglePeriodicOcr() {
         val turningOn = !OcrState.isPeriodicEnabled
-        if (turningOn) OcrState.setActionMode(OcrState.MODE_KUAISHOU_REPLAY)
         if (turningOn && !ScreenCaptureService.isRunning) {
-            // 投影未常驻：先弹授权，授权成功后再自动开启定时识别。
+            // 投影未常驻：先弹授权，授权成功后自动开启识别。
             OcrState.requestPeriodicAfterAuth = true
             try {
-                CapturePermissionActivity.launch(this, captureNow = false)
+                CapturePermissionActivity.launch(this)
             } catch (e: Exception) {
                 OcrState.requestPeriodicAfterAuth = false
                 Log.e("FloatingWindowService", "startPeriodicOcr failed: ${e.message}", e)
@@ -737,6 +735,25 @@ class FloatingWindowService : Service() {
             OcrState.setPeriodicEnabled(false)
         } else {
             ScreenCaptureService.setPeriodicEnabled(this, turningOn)
+        }
+    }
+
+    /** 从悬浮窗点「模型识别」：开启/关闭 MobileCLIP2-S2 模型识别（与定时识别互斥）。 */
+    private fun toggleModelRecognition() {
+        val turningOn = !OcrState.isModelEnabled
+        if (turningOn && !ScreenCaptureService.isRunning) {
+            // 投影未常驻：先弹授权，授权成功后自动开启模型识别。
+            OcrState.requestModelAfterAuth = true
+            try {
+                CapturePermissionActivity.launch(this)
+            } catch (e: Exception) {
+                OcrState.requestModelAfterAuth = false
+                Log.e("FloatingWindowService", "startModelRecognition failed: ${e.message}", e)
+            }
+        } else if (!turningOn && !ScreenCaptureService.isRunning) {
+            OcrState.setModelEnabled(false)
+        } else {
+            ScreenCaptureService.setModelEnabled(this, turningOn)
         }
     }
 
@@ -755,6 +772,28 @@ class FloatingWindowService : Service() {
             putExtra(MainActivity.EXTRA_TARGET_PAGE, MainActivity.TARGET_PAGE_SETTINGS)
         }
         startActivity(intent)
+    }
+
+    /**
+     * 点「重启」：先拉起主界面，再延时杀掉自身进程。
+     * 悬浮窗服务与截屏服务都是 START_STICKY，进程被杀后系统会自动重建悬浮窗；
+     * 采集管线（虚拟屏/ImageReader/帧线程）随进程一起重建，这是采集假死唯一可靠的恢复手段。
+     * 重启后需重新点「识别」并走一次投影授权。
+     */
+    private fun restartApp() {
+        StateLog.log(this, "用户点击「重启」：即将重启应用")
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            startActivity(launch)
+        }
+        // 等启动 Intent 被系统处理后再自杀，避免重启动作被打断。
+        mainHandler.postDelayed(restartKillRunnable, RESTART_KILL_DELAY_MS)
+    }
+
+    private val restartKillRunnable = Runnable {
+        android.os.Process.killProcess(android.os.Process.myPid())
+        kotlin.system.exitProcess(10)
     }
 
     private fun removeFloatingView() {
@@ -837,12 +876,15 @@ class FloatingWindowService : Service() {
         private const val DRAG_CAPTURE_RESUME_DELAY_MS = 300L
         /** 日志面板点击后显示时长。 */
         private const val LOG_PANEL_SHOW_MS = 1_000L
+        /** 点「重启」后多久杀掉自身进程（等启动 Intent 先被系统处理）。 */
+        private const val RESTART_KILL_DELAY_MS = 600L
         private const val COLOR_RED = "#CCE53935"
         private const val COLOR_BLUE = "#CC1E88E5"
         private const val COLOR_GREEN = "#CC43A047"
         private const val COLOR_GRAY = "#CC546E7A"
         private const val COLOR_PURPLE = "#CC8E24AA"
         private const val COLOR_TEAL = "#CC00897B"
+        private const val COLOR_ORANGE = "#CCFB8C00"
 
         @Volatile
         var isRunning: Boolean = false

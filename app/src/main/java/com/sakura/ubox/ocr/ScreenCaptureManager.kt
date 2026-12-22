@@ -19,7 +19,7 @@ import com.sakura.ubox.util.StateLog
  * 重复调用会抛
  * `SecurityException: Don't take multiple captures by invoking MediaProjection#createVirtualDisplay multiple times on the same instance.`
  * 因此这里在 [prepare] 时一次性创建 VirtualDisplay + ImageReader 并全程保活，
- * 点 OCR 时只是从常驻的 ImageReader 里取一帧，不再重建。
+ * 定时轮询取帧时只是从常驻的 ImageReader 里取一帧，不再重建。
  *
  * 取帧策略（常驻消费、保留最新帧）：ImageReader 回调**始终**排空队列、只把最新一帧留在
  * latestFrame，与「有没有取帧请求」完全解耦；请求到来时直接取走持有的最新帧立即交付，
@@ -68,17 +68,15 @@ class ScreenCaptureManager(
     /** 本轮帧饥饿是否已写过 StateLog（每轮只写一次；有新帧后复位）。 */
     private var starvationReported = false
 
-    /** 取帧请求等不到帧的兜底：放弃并回调交付完成，同时上报帧饥饿。 */
+    /** 取帧请求等不到帧的兜底：放弃请求并上报帧饥饿。 */
     private val captureWaitTimeout = Runnable {
         val req = pendingRequest ?: return@Runnable
         pendingRequest = null
         reportFrameStarvation("帧请求等待 ${FRAME_TIMEOUT_MS}ms 仍无新帧")
-        runCatching { req.onDelivered.invoke() }
     }
 
     private data class PendingRequest(
-        val onFrame: (Image) -> Unit,
-        val onDelivered: () -> Unit
+        val onFrame: (Image) -> Unit
     )
 
     /**
@@ -172,39 +170,33 @@ class ScreenCaptureManager(
      * 从常驻 ImageReader 取一帧。
      * 有持有的最新帧就直接交付（画面静止无需等新帧）；没有才登记等待请求并启动超时兜底。
      */
-    fun captureOneFrame(
-        onFrame: (image: Image) -> Unit,
-        onDelivered: () -> Unit
-    ) {
+    fun captureOneFrame(onFrame: (image: Image) -> Unit) {
         val reader = imageReader
         val handler = workerHandler
         if (reader == null || handler == null || projection == null) {
             Log.w(TAG, "captureOneFrame: projection not prepared")
-            onDelivered()
             return
         }
         handler.post {
-            // 仍有等待中的请求时，新请求取代它（回调旧请求的交付完成，避免悬挂）。
-            pendingRequest?.let { old -> runCatching { old.onDelivered.invoke() } }
+            // 仍有等待中的请求时，新请求取代它（旧请求直接丢弃，避免悬挂）。
             pendingRequest = null
             handler.removeCallbacks(captureWaitTimeout)
 
             val frame = latestFrame
             latestFrame = null
             if (frame != null) {
-                deliver(PendingRequest(onFrame, onDelivered), frame)
+                deliver(PendingRequest(onFrame), frame)
             } else {
                 noteNoFrameAvailable()
-                pendingRequest = PendingRequest(onFrame, onDelivered)
+                pendingRequest = PendingRequest(onFrame)
                 handler.postDelayed(captureWaitTimeout, FRAME_TIMEOUT_MS)
             }
         }
     }
 
-    /** 交付一帧给业务回调，随后回调交付完成；图片关闭由业务方负责。 */
+    /** 交付一帧给业务回调；图片关闭由业务方负责。 */
     private fun deliver(req: PendingRequest, image: Image) {
         safeDeliver(req.onFrame, image)
-        runCatching { req.onDelivered.invoke() }
     }
 
     /** 交付一帧给业务回调，整体兜底防止回调异常杀进程。 */
@@ -218,7 +210,7 @@ class ScreenCaptureManager(
         }
     }
 
-    /** 撤销尚未完成的取帧请求，避免旧帧/超时回调继续触发识别或弹框。 */
+    /** 撤销尚未完成的取帧请求，避免旧帧回调继续触发识别。 */
     fun cancelPendingRequest() {
         workerHandler?.removeCallbacks(captureWaitTimeout)
         pendingRequest = null

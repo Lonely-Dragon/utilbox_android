@@ -14,7 +14,7 @@ import com.equationl.ncnnandroidppocr.bean.ModelType
  *
  * ncnn 引擎的 so 按 16 KB 页大小对齐，兼容 Android 15+ 16 KB 设备。
  * 模型放在 assets 根目录（PP_OCRv5_mobile_*），首次识别时加载，之后复用。
- * recognize() 为同步方法，供 ImageReader 回调线程调用。
+ * recognizeBitmap() 为同步方法，供专用 OCR 工作线程（UBoxOcr）调用。
  */
 class OcrEngine(context: Context) {
     private val ocr = OCR()
@@ -39,25 +39,6 @@ class OcrEngine(context: Context) {
             }
             Log.d(TAG, "PaddleOCR(ncnn) initialized=$initialized")
             return initialized
-        }
-    }
-
-    /**
-     * 识别一帧 YUV 图像，返回文字块（坐标为旋转后图像中的像素，与屏幕坐标一致）。
-     * @param image ImageReader 提供的 YUV_420_888 图像，调用方负责在返回后 close()。
-     */
-    fun recognize(image: Image): List<RecognizedText> = recognize(image, 1f)
-
-    /**
-     * 与 [recognize] 相同，但可在 OCR 前把画面等比缩小（如 0.5 倍）以降低耗时。
-     * 用于定时检测等高频场景。返回坐标会除回 scale，仍是屏幕绝对像素坐标。
-     */
-    fun recognize(image: Image, scale: Float): List<RecognizedText> {
-        val bitmap = prepareBitmap(image, scale) ?: return emptyList()
-        return try {
-            recognizeBitmap(bitmap, scale)
-        } finally {
-            bitmap.recycle()
         }
     }
 

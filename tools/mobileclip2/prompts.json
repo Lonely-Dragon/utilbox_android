@@ -1,0 +1,30 @@
+{
+  "positive": [
+    "a photo of a young woman",
+    "a photo of a beautiful young woman",
+    "a photo of an attractive young woman",
+    "a photo of a smiling young woman looking at the camera",
+    "a photo of a young woman in a dress",
+    "a photo of a young woman dancing",
+    "a photo of a beautiful young woman dancing",
+    "a photo of a young female dancer performing on stage",
+    "a photo of a young woman in her twenties",
+    "a video frame of a young woman"
+  ],
+  "negative": [
+    "a photo of an old woman",
+    "a photo of a middle-aged woman",
+    "a photo of a woman in her fifties",
+    "a photo of a child",
+    "a photo of a little girl",
+    "a photo of a teenage girl",
+    "a photo of a man",
+    "a photo of a handsome man",
+    "a photo of a group of men",
+    "a photo of a landscape with mountains and trees",
+    "a photo of an animal",
+    "a photo of an everyday object",
+    "a photo of a screen with text",
+    "a photo of a mobile app interface on a screen"
+  ]
+}

@@ -20,13 +20,10 @@ class CapturePermissionActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.d(TAG, "onCreate: requesting screen capture permission")
-        captureNow = intent.getBooleanExtra(EXTRA_CAPTURE_NOW, false)
         val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         @Suppress("DEPRECATION")
         startActivityForResult(pm.createScreenCaptureIntent(), REQUEST_CAPTURE)
     }
-
-    private var captureNow = false
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -40,20 +37,20 @@ class CapturePermissionActivity : Activity() {
                     action = ScreenCaptureService.ACTION_START
                     putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
                     putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
-                    putExtra(ScreenCaptureService.EXTRA_CAPTURE_NOW, captureNow)
-                    // 兼容旧标志：常驻模式下是否立刻截帧由 EXTRA_CAPTURE_NOW 决定
-                    putExtra(ScreenCaptureService.EXTRA_SINGLE_SHOT, captureNow)
                 }
                 startForegroundService(intent)
                 OcrState.setCapturing(true)
-                Toast.makeText(
-                    this,
-                    if (captureNow) "OCR 截屏已启动" else if (OcrState.requestPeriodicAfterAuth) "OCR 截屏权限已就绪，定时识别开启中" else "OCR 截屏权限已就绪",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val pendingMessage = when {
+                    OcrState.requestPeriodicAfterAuth -> "截屏权限已就绪，识别开启中"
+                    OcrState.requestModelAfterAuth -> "截屏权限已就绪，模型识别开启中"
+                    else -> "截屏权限已就绪"
+                }
+                Toast.makeText(this, pendingMessage, Toast.LENGTH_SHORT).show()
             } else {
                 OcrState.requestPeriodicAfterAuth = false
+                OcrState.requestModelAfterAuth = false
                 OcrState.setPeriodicEnabled(false)
+                OcrState.setModelEnabled(false)
                 Log.w(TAG, "permission denied or data null")
                 StateLog.log(this, "截屏授权被拒绝")
                 Toast.makeText(this, "未授予截屏权限", Toast.LENGTH_SHORT).show()
@@ -71,13 +68,11 @@ class CapturePermissionActivity : Activity() {
     companion object {
         private const val TAG = "CapturePermissionActivity"
         private const val REQUEST_CAPTURE = 1001
-        const val EXTRA_CAPTURE_NOW = "capture_now"
 
-        /** 从悬浮窗发起：若服务未常驻，授权成功后立刻截一帧并弹框。 */
-        fun launch(context: Context, captureNow: Boolean) {
+        /** 从悬浮窗发起：服务未常驻时，授权成功后自动开启识别。 */
+        fun launch(context: Context) {
             val intent = Intent(context, CapturePermissionActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                putExtra(EXTRA_CAPTURE_NOW, captureNow)
             }
             context.startActivity(intent)
         }
